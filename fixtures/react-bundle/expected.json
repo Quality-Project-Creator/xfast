@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "tool": {"name": "xfast", "version": "0.8.0-alpha.0", "corpus": "performance-experts@1.0.3"},
+  "run": {"id": "sha256:55f20a97f0d08fc454f6adb0753af08cbf107fa74b2188c2e183b8e1e4db141d", "mode": "analyze", "target": "input", "stacks": ["react"], "offline": true, "model": {"id": "xfd-rulechain-0.8.0", "nodes": 72, "checksum": "sha256:667760f25298e7ce959cde5c35a754e228ca102126b643875529b0d6736dbc9e"}},
+  "environment": {},
+  "capabilities": {"analysis": "full", "measurement": "degraded", "degraded_reason": "no_runtime_metrics_imported"},
+  "findings": [
+    {"id": "F-001", "rule": "react.bundle.analyzable_paths", "severity": "high", "impact_source": "vercel-react-best-practices#bundle-analyzable-paths#HIGH", "confidence": 1.0, "location": {"file": "app/api/files/route.ts", "line": 7, "column": 3}, "evidence": {"fact": "react.import.dynamic_nonliteral", "detail": "dynamic import or fs/path argument is not statically analyzable"}, "decision_path": [1000, 1001, 1002, 1090], "recommendation": "Replace the computed path with a statically analyzable literal map.", "patch": {"id": "P-001", "kind": "rewrite", "template": "ts.import.dynamic_literal_map", "safe": false}, "advisory": false},
+    {"id": "F-002", "rule": "react.bundle.barrel_imports", "severity": "critical", "impact_source": "vercel-react-best-practices#bundle-barrel-imports#CRITICAL", "confidence": 1.0, "location": {"file": "app/editor/Editor.tsx", "line": 4, "column": 1}, "evidence": {"fact": "js.import.barrel_package", "detail": "named imports resolve through a barrel package or local index"}, "decision_path": [700, 701, 702, 790], "recommendation": "Import the module path directly or enable optimizePackageImports.", "patch": {"id": "P-002", "kind": "rewrite", "template": "ts.import.direct_path", "safe": false}, "advisory": false},
+    {"id": "F-003", "rule": "react.bundle.dynamic_imports", "severity": "critical", "impact_source": "vercel-react-best-practices#bundle-dynamic-imports#CRITICAL", "confidence": 0.72, "location": {"file": "app/editor/page.tsx", "line": 4, "column": 1}, "evidence": {"fact": "react.import.heavy_static", "detail": "heavy module is statically imported in a client-reachable file"}, "decision_path": [800, 801, 890], "recommendation": "Consider next/dynamic for this heavy module once bundle evidence confirms it.", "patch": null, "advisory": true},
+    {"id": "F-004", "rule": "react.bundle.defer_third_party", "severity": "medium", "impact_source": "vercel-react-best-practices#bundle-defer-third-party#MEDIUM", "confidence": 1.0, "location": {"file": "app/layout.tsx", "line": 4, "column": 1}, "evidence": {"fact": "react.import.third_party_noncritical", "detail": "root layout statically imports a non-critical third-party module"}, "decision_path": [900, 901, 902, 990], "recommendation": "Load the non-critical third-party script with next/dynamic and ssr:false.", "patch": {"id": "P-004", "kind": "rewrite", "template": "tsx.import.to_dynamic_ssr_false", "safe": true}, "advisory": false},
+    {"id": "F-005", "rule": "react.bundle.analyzable_paths", "severity": "high", "impact_source": "vercel-react-best-practices#bundle-analyzable-paths#HIGH", "confidence": 1.0, "location": {"file": "lib/loadFrames.ts", "line": 3, "column": 3}, "evidence": {"fact": "react.import.dynamic_nonliteral", "detail": "dynamic import or fs/path argument is not statically analyzable"}, "decision_path": [1000, 1001, 1002, 1090], "recommendation": "Replace the computed path with a statically analyzable literal map.", "patch": {"id": "P-005", "kind": "rewrite", "template": "ts.import.dynamic_literal_map", "safe": false}, "advisory": false}
+  ],
+  "budgets": [],
+  "metrics": {},
+  "verdict": {"keep": [], "revert": [], "ledger": ".xfast/ledger.yaml"},
+  "summary": {"findings": 5, "by_severity": {"critical": 2, "high": 2, "medium": 1}, "estimated_total_gain": "high"},
+  "suppressed": []
+}

@@ -1,0 +1,85 @@
+schema_version: 1
+tool:
+  name: xfast
+  version: 0.8.0-alpha.0
+  corpus: performance-experts@1.0.3
+run:
+  id: sha256:b439b7dcaaccc2399a8df19bcfdaa6163fe493d32df1a52b2792820e5fd35ebf
+  mode: analyze
+  target: input
+  stacks: [react]
+  offline: true
+  model:
+    id: xfd-rulechain-0.8.0
+    nodes: 72
+    checksum: sha256:667760f25298e7ce959cde5c35a754e228ca102126b643875529b0d6736dbc9e
+environment: {}
+capabilities:
+  analysis: full
+  measurement: degraded
+  degraded_reason: no_runtime_metrics_imported
+findings:
+  - id: F-001
+    rule: react.async.dependencies
+    severity: critical
+    impact_source: vercel-react-best-practices#async-dependencies#CRITICAL
+    confidence: 1.0
+    location:
+      file: app/api/profile/route.ts
+      line: 3
+      column: 3
+    evidence:
+      fact: js.await.promise_all_arg_count
+      detail: "an independent await is queued after the Promise.all() group"
+    decision_path: [400, 401, 402, 403, 404, 490]
+    recommendation: "Start the independent call before awaiting Promise.all() and reuse the handle."
+    patch: null
+  - id: F-002
+    rule: react.async.api_routes
+    severity: critical
+    impact_source: vercel-react-best-practices#async-api-routes#CRITICAL
+    confidence: 1.0
+    location:
+      file: app/api/report/route.ts
+      line: 3
+      column: 3
+    evidence:
+      fact: react.route.handler
+      detail: "route handler awaits a waterfall whose prefix could start earlier"
+    decision_path: [500, 501, 502, 503, 504, 505, 506, 590]
+    recommendation: "Start every independent fetch as a promise before the first await."
+    patch:
+      id: P-002
+      kind: rewrite
+      template: ts.route.start_promises_early
+      safe: true
+  - id: F-003
+    rule: react.async.suspense_boundaries
+    severity: high
+    impact_source: vercel-react-best-practices#async-suspense-boundaries#HIGH
+    confidence: 1.0
+    location:
+      file: "app/product/[id]/page.tsx"
+      line: 3
+      column: 3
+    evidence:
+      fact: react.component.async_server
+      detail: "async server component awaits before returning JSX, no Suspense in file"
+    decision_path: [600, 601, 602, 690]
+    recommendation: "Wrap the async server component in a Suspense boundary."
+    patch:
+      id: P-003
+      kind: rewrite
+      template: tsx.async_component.wrap_suspense
+      safe: false
+budgets: []
+metrics: {}
+verdict:
+  keep: []
+  revert: []
+  ledger: .xfast/ledger.yaml
+summary:
+  findings: 3
+  by_severity: { critical: 2, high: 1 }
+  estimated_total_gain: high
+suppressed: []

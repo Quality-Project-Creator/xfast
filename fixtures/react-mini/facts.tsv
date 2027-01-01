@@ -1,0 +1,19 @@
+# react-mini fact vector (facts-v0 keys; '*' = repo scope)
+*	repo.build.framework	next
+*	repo.react.compiler_enabled	false
+app/dashboard/page.tsx	js.async.await_count	3
+app/dashboard/page.tsx	js.await.sequence_independent	true
+app/dashboard/page.tsx	js.await.has_dependency	false
+app/dashboard/page.tsx	js.await.in_loop	false
+app/dashboard/page.tsx	js.await.same_try_block	false
+app/dashboard/page.tsx	react.component.async_server	false
+lib/flags.ts	js.async.await_count	1
+lib/flags.ts	js.await.flag_guard_order	await_first
+lib/flags.ts	js.await.flag_guard_cheap_operand	true
+lib/flags.ts	js.await.flag_guard_operand_independent	true
+lib/profile.ts	js.async.await_count	1
+lib/profile.ts	js.await.binding_branch_use_count	1
+lib/profile.ts	js.await.guard_before_use	true
+lib/profile.ts	js.await.in_loop	false
+app/dashboard/layout.tsx	js.async.await_count	0
+components/Header.tsx	js.async.await_count	0

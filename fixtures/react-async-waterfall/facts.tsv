@@ -1,0 +1,27 @@
+# react-async-waterfall fact vector (facts-v0 keys; '*' = repo scope)
+*	repo.build.framework	next
+*	repo.react.compiler_enabled	false
+app/api/profile/route.ts	js.async.await_count	2
+app/api/profile/route.ts	js.await.promise_all_arg_count	2
+app/api/profile/route.ts	js.await.promise_all_then_independent	true
+app/api/profile/route.ts	js.await.independent_tail_count	1
+app/api/profile/route.ts	js.await.uses_better_all	false
+app/api/profile/route.ts	js.await.parallelizable_prefix	false
+app/api/profile/route.ts	react.route.handler	true
+app/api/profile/route.ts	js.await.waterfall_chain_length	2
+app/api/report/route.ts	js.async.await_count	3
+app/api/report/route.ts	js.await.waterfall_chain_length	3
+app/api/report/route.ts	js.await.parallelizable_prefix	true
+app/api/report/route.ts	js.await.in_loop	false
+app/api/report/route.ts	js.await.promise_all_arg_count	0
+app/api/report/route.ts	react.route.handler	true
+app/product/[id]/page.tsx	react.component.async_server	true
+app/product/[id]/page.tsx	react.component.awaits_before_jsx	true
+app/product/[id]/page.tsx	react.jsx.suspense_boundary_in_file	false
+app/product/[id]/page.tsx	js.async.await_count	1
+app/product/[id]/page.tsx	js.await.binding_branch_use_count	0
+app/product/[id]/page.tsx	js.await.guard_before_use	false
+app/product/layout.tsx	js.async.await_count	0
+app/product/layout.tsx	react.component.async_server	false
+components/Skeleton.tsx	js.async.await_count	0
+lib/db.ts	js.async.await_count	0

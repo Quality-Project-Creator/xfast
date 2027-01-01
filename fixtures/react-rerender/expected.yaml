@@ -1,0 +1,93 @@
+schema_version: 1
+tool:
+  name: xfast
+  version: 0.8.0-alpha.0
+  corpus: performance-experts@1.0.3
+run:
+  id: sha256:5ab84f1dd17e4821424cb486a5da199f72225ab19681279d462aec8f2ae276e3
+  mode: analyze
+  target: input
+  stacks: [react]
+  offline: true
+  model:
+    id: xfd-rulechain-0.8.0
+    nodes: 72
+    checksum: sha256:667760f25298e7ce959cde5c35a754e228ca102126b643875529b0d6736dbc9e
+environment: {}
+capabilities:
+  analysis: full
+  measurement: degraded
+  degraded_reason: no_runtime_metrics_imported
+findings:
+  - id: F-001
+    rule: react.rerender.simple_expression_in_memo
+    severity: low
+    impact_source: vercel-react-best-practices#rerender-simple-expression-in-memo#LOW-MEDIUM
+    confidence: 1.0
+    location:
+      file: components/Header.tsx
+      line: 5
+      column: 3
+    evidence:
+      fact: react.hook.usememo
+      detail: "useMemo body is a primitive expression with <=3 operators"
+    decision_path: [1200, 1201, 1202, 1203, 1204, 1205, 1290]
+    recommendation: "Drop useMemo here: the body returns a primitive from a simple expression."
+    patch:
+      id: P-001
+      kind: rewrite
+      template: tsx.usememo.remove_for_primitive
+      safe: true
+  - id: F-002
+    rule: react.rerender.simple_expression_in_memo
+    severity: low
+    impact_source: vercel-react-best-practices#rerender-simple-expression-in-memo#LOW-MEDIUM
+    confidence: 1.0
+    location:
+      file: components/MemoPanel.tsx
+      line: 8
+      column: 3
+    evidence:
+      fact: react.hook.usememo
+      detail: "useMemo body is a primitive expression with <=3 operators"
+    decision_path: [1200, 1201, 1202, 1203, 1204, 1205, 1290]
+    recommendation: "Drop useMemo here: the body returns a primitive from a simple expression."
+    patch:
+      id: P-002
+      kind: rewrite
+      template: tsx.usememo.remove_for_primitive
+      safe: true
+  - id: F-003
+    rule: react.rerender.memo
+    severity: medium
+    impact_source: vercel-react-best-practices#rerender-memo#MEDIUM
+    confidence: 0.68
+    location:
+      file: components/ReportTable.tsx
+      line: 3
+      column: 3
+    evidence:
+      fact: react.component.expensive_before_early_return
+      detail: "expensive work is built before the early-return guard and is not memoized"
+    decision_path: [1100, 1101, 1102, 1103, 1104, 1190]
+    recommendation: "Extract the expensive pre-guard work into a memoized child component."
+    patch: null
+    advisory: true
+budgets: []
+metrics: {}
+verdict:
+  keep: []
+  revert: []
+  ledger: .xfast/ledger.yaml
+summary:
+  findings: 3
+  by_severity: { medium: 1, low: 2 }
+  estimated_total_gain: low
+suppressed:
+  - rule: react.rerender.memo
+    location:
+      file: components/MemoPanel.tsx
+      line: 5
+      column: 3
+    reason: conflict_with_react.rerender.simple_expression_in_memo
+    overruled_by: react.rerender.simple_expression_in_memo

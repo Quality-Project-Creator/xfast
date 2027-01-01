@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "tool": {"name": "xfast", "version": "0.8.0-alpha.0", "corpus": "performance-experts@1.0.3"},
+  "run": {"id": "sha256:401145165f732211892d6c6c0f8f67a630479ad134b3d612857790bc099d663c", "mode": "analyze", "target": "input", "stacks": ["react"], "offline": true, "model": {"id": "xfd-rulechain-0.8.0", "nodes": 72, "checksum": "sha256:667760f25298e7ce959cde5c35a754e228ca102126b643875529b0d6736dbc9e"}},
+  "environment": {},
+  "capabilities": {"analysis": "full", "measurement": "degraded", "degraded_reason": "no_runtime_metrics_imported"},
+  "findings": [],
+  "budgets": [],
+  "metrics": {},
+  "verdict": {"keep": [], "revert": [], "ledger": ".xfast/ledger.yaml"},
+  "summary": {"findings": 0, "by_severity": {}, "estimated_total_gain": "none"},
+  "suppressed": []
+}

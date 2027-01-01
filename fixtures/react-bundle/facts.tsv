@@ -1,0 +1,18 @@
+# react-bundle fact vector (facts-v0 keys; '*' = repo scope)
+*	repo.build.framework	next
+*	repo.build.optimize_package_imports	false
+*	repo.react.compiler_enabled	false
+app/api/files/route.ts	react.fs.path_variable_segment	true
+app/api/files/route.ts	react.import.dynamic_nonliteral	false
+app/api/files/route.ts	react.import.dynamic_literal_map	false
+app/api/files/route.ts	js.async.await_count	1
+app/editor/Editor.tsx	js.import.barrel_package	true
+app/editor/Editor.tsx	react.import.named_from_barrel_count	1
+app/editor/page.tsx	react.import.heavy_static	true
+app/editor/page.tsx	react.import.dynamic_wrapped	false
+app/layout.tsx	react.import.third_party_noncritical	true
+app/layout.tsx	react.file.is_root_layout	true
+app/layout.tsx	react.import.dynamic_wrapped	false
+lib/loadFrames.ts	react.import.dynamic_nonliteral	true
+lib/loadFrames.ts	react.import.dynamic_literal_map	false
+lib/loadFrames.ts	react.fs.path_variable_segment	false
