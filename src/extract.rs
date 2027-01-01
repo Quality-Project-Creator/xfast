@@ -123,6 +123,12 @@ const NEXT_DEFAULT_OPTIMIZED: [&str; 75] = [
 ];
 const BARREL_REVIEW_REASON: &str =
     "barrel package may be optimized by framework defaults; verify before acting";
+const BARREL_VERSION_REVIEW_REASON: &str =
+    "next version unknown or <13.5; default optimizePackageImports not assumed";
+/// `optimizePackageImports` 默认包列表自 Next.js 13.5.0 引入（对 v13.4.19 与
+/// v13.5.0 的 `packages/next/src/server/config.ts` 核对；13.4 及更早无默认列表）。
+const NEXT_OPTIMIZE_DEFAULTS_SINCE: (u32, u32, u32) = (13, 5, 0);
+const ROUTE_METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
 /// 抽取阶段的降级候选：规则无法证明成立、也不应给安全建议，显式降级为 needs_review。
 #[derive(Clone)]
@@ -155,6 +161,9 @@ pub fn extract(root: &Path) -> Extracted {
         .find(|(key, _)| *key == "repo.build.optimize_package_imports")
         .map(|(_, value)| value == "true")
         .unwrap_or(false);
+    let manifest = fs::read_to_string(root.join("package.json")).unwrap_or_default();
+    let next_version = parse_next_version(&manifest);
+    let next_optimize_defaults = framework == "next" && next_version_has_defaults(next_version);
     for (key, value) in repo_rows {
         rows.push(("*".to_string(), key, value, None));
     }
@@ -170,8 +179,14 @@ pub fn extract(root: &Path) -> Extracted {
             Ok(text) => text,
             Err(_) => continue,
         };
-        let (facts, file_reviews) =
-            file_facts(root, relative, &text, &framework, optimize_packages);
+        let (facts, file_reviews) = file_facts(
+            root,
+            relative,
+            &text,
+            &framework,
+            optimize_packages,
+            next_optimize_defaults,
+        );
         keys += facts.len();
         reviews.extend(file_reviews);
         for (key, value, span) in facts {
@@ -236,6 +251,7 @@ fn file_facts(
     text: &str,
     framework: &str,
     optimize_packages: bool,
+    next_optimize_defaults: bool,
 ) -> (Vec<Fact>, Vec<Review>) {
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<Fact> = Vec::new();
@@ -273,13 +289,8 @@ fn file_facts(
         let earlier: Vec<&String> = awaits[..index].iter().flat_map(|(_, names)| names.iter()).collect();
         !earlier.iter().any(|name| references(lines[*line], name))
     });
-    push(
-        "js.await.parallelizable_prefix",
-        (await_count >= 3 && independent_prefix && !in_loop).to_string(),
-        first_await,
-    );
-    // 近似：把「串行 await 条数」当作瀑布链长（facts-v0 F21 的绑定引用链在此按条数取上界）。
-    push("js.await.waterfall_chain_length", await_count.to_string(), first_await);
+    let mut parallelizable_prefix = await_count >= 3 && independent_prefix && !in_loop;
+    let mut waterfall_chain_length = await_count;
 
     if let Some((index, args)) = promise_all(&lines) {
         let pa_span = line_substr_span(&lines, index, "Promise.all(");
@@ -327,11 +338,31 @@ fn file_facts(
     push("js.await.binding_branch_use_count", branch_uses.to_string(), defer_span);
     push("js.await.guard_before_use", guard_before_use.to_string(), defer_span);
 
-    let route = route_handler(file, text);
-    let route_span = first_substr_span(&lines, "export async function GET")
-        .or_else(|| first_substr_span(&lines, "export function GET"))
-        .or_else(|| first_substr_span(&lines, "'use server'"));
+    let route_span;
+    let route;
+    if is_route_file(file) {
+        let analysis = analyze_route_file(&lines);
+        route = analysis.handler_found;
+        route_span = analysis.span;
+        // 路由文件按「单个处理函数」隔离评估，不再把 GET/POST/PATCH 的 await 合并；
+        // 只有函数内数据依赖闭包能证明某个 await 与全部前序 await 无关时才置 true。
+        parallelizable_prefix = analysis.parallelizable_prefix && !in_loop;
+        waterfall_chain_length = analysis.waterfall;
+    } else {
+        route = text.contains("'use server'");
+        route_span = first_substr_span(&lines, "'use server'");
+    }
     push("react.route.handler", route.to_string(), route_span);
+    push(
+        "js.await.parallelizable_prefix",
+        parallelizable_prefix.to_string(),
+        route_span.or(first_await),
+    );
+    push(
+        "js.await.waterfall_chain_length",
+        waterfall_chain_length.to_string(),
+        route_span.or(first_await),
+    );
     push(
         "react.file.is_root_layout",
         is_root_layout(file).to_string(),
@@ -346,15 +377,21 @@ fn file_facts(
         async_span.or(first_await),
     );
     let suspense_span = first_substr_span(&lines, "<Suspense");
+    let route_loading_boundary = has_route_loading_boundary(root, file);
     push(
         "react.jsx.suspense_boundary_in_file",
-        text.contains("<Suspense").to_string(),
+        (text.contains("<Suspense") || route_loading_boundary).to_string(),
         suspense_span,
     );
 
     let import_entries = import_entries(&lines);
     let mut actionable_barrel: Option<(&ImportEntry, i64)> = None;
     let mut review_barrel: Option<&ImportEntry> = None;
+    let mut review_barrel_reason = if framework == "next" && !next_optimize_defaults {
+        BARREL_VERSION_REVIEW_REASON
+    } else {
+        BARREL_REVIEW_REASON
+    };
     for entry in &import_entries {
         if entry.type_only || entry.named_runtime < 1 || !is_barrel(root, file, &entry.source) {
             continue;
@@ -366,7 +403,8 @@ fn file_facts(
             }
             continue;
         }
-        let known_default = framework == "next" && is_next_default_optimized(&entry.source);
+        let known_default =
+            framework == "next" && next_optimize_defaults && is_next_default_optimized(&entry.source);
         if known_default {
             continue;
         }
@@ -374,6 +412,11 @@ fn file_facts(
         if may_be_frame_default {
             if review_barrel.is_none() {
                 review_barrel = Some(entry);
+                review_barrel_reason = if framework == "next" && !next_optimize_defaults {
+                    BARREL_VERSION_REVIEW_REASON
+                } else {
+                    BARREL_REVIEW_REASON
+                };
             }
         } else {
             match &mut actionable_barrel {
@@ -495,7 +538,7 @@ fn file_facts(
                 file: file.to_string(),
                 line: Some(entry.span.0),
                 column: Some(entry.span.1),
-                reason: BARREL_REVIEW_REASON,
+                reason: review_barrel_reason,
             });
         }
     }
@@ -780,6 +823,18 @@ fn await_independence(
         }
         let first_line = group[0].line;
         let last_line = group[group.len() - 1].line;
+        let scope_end = group
+            .iter()
+            .map(|site| scope_end_line(lines, site))
+            .max()
+            .unwrap_or(last_line);
+        let mut scan_end = last_line;
+        for site in &group {
+            scan_end = scan_end.max(await_statement_end_line(
+                lines, site.line, site.col, scope_end,
+            ));
+        }
+        let scan_end = scan_end.min(scope_end);
         let mut derived: Vec<String> = group[0].bindings.clone();
         let mut dependency = false;
         let mut ambiguous = false;
@@ -794,30 +849,26 @@ fn await_independence(
                 unsupported = true;
             }
         }
-        for line_index in (first_line + 1)..=last_line {
+        for line_index in (first_line + 1)..=scan_end {
             let line = lines.get(line_index).copied().unwrap_or("");
             let trimmed = line.trim_start();
+            let is_await_line = group.iter().any(|site| site.line == line_index);
+            let in_await_stmt = group.iter().any(|site| {
+                line_index >= site.line
+                    && line_index
+                        <= await_statement_end_line(lines, site.line, site.col, scope_end)
+            });
             if !trimmed.starts_with("//") {
-                if !trimmed.starts_with("return")
-                    && (trimmed.starts_with("if ")
-                        || trimmed.starts_with("if(")
-                        || trimmed.starts_with("for ")
-                        || trimmed.starts_with("for(")
-                        || trimmed.starts_with("while ")
-                        || trimmed.starts_with("while(")
-                        || trimmed.starts_with("switch ")
-                        || trimmed.starts_with("switch(")
-                        || trimmed.starts_with("try")
-                        || trimmed.starts_with("catch"))
-                {
+                if is_control_flow_line(trimmed) && !trimmed.starts_with("return") {
                     control_flow = true;
                 }
                 if derived.iter().any(|name| references(line, name)) {
-                    let is_await_line = group.iter().any(|site| site.line == line_index);
                     let is_decl = trimmed.starts_with("const ")
                         || trimmed.starts_with("let ")
                         || trimmed.starts_with("var ");
-                    if is_await_line || is_decl {
+                    // 等待语句的多行参数、控制流条件或中间声明引用前序 await 结果，
+                    // 都构成真实数据/控制依赖；不能被当作“不确定”而继续给建议。
+                    if is_await_line || is_decl || in_await_stmt || is_control_flow_line(trimmed) {
                         dependency = true;
                         if dependency_span.is_none() {
                             dependency_span = Some(line_span(lines, line_index));
@@ -1070,16 +1121,6 @@ fn defer_candidate(lines: &[&str]) -> (i64, bool) {
 
 // ---------------------------------------------------------------- react facts
 
-fn route_handler(file: &str, text: &str) -> bool {
-    let is_route = file.ends_with("/route.ts")
-        || file.ends_with("/route.js")
-        || file.ends_with("/route.tsx");
-    if !is_route {
-        return text.contains("'use server'");
-    }
-    text.contains("export async function GET") || text.contains("export function GET")
-}
-
 fn is_root_layout(file: &str) -> bool {
     file.ends_with("app/layout.tsx")
         || file.ends_with("app/layout.jsx")
@@ -1205,6 +1246,371 @@ fn async_component(lines: &[&str]) -> (bool, bool, Option<(u32, u32)>) {
     (is_component, awaits_before_jsx, span)
 }
 
+fn is_control_flow_line(trimmed: &str) -> bool {
+    let t = trimmed.trim_start();
+    if t.starts_with("//") {
+        return false;
+    }
+    [
+        "if ", "if(", "for ", "for(", "while ", "while(", "switch ", "switch(", "try", "catch",
+        "else", "return", "throw",
+    ]
+    .iter()
+    .any(|prefix| t.starts_with(prefix))
+}
+
+fn parse_semver_prefix(raw: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = raw.trim().trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '^' | '~' | '>' | '<' | '=' | 'v')
+    });
+    let mut nums = [0u32; 3];
+    let mut count = 0usize;
+    for part in trimmed.split(['.', '-', '+']) {
+        if count >= 3 {
+            break;
+        }
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            if count == 0 {
+                return None;
+            }
+            break;
+        }
+        nums[count] = digits.parse().ok()?;
+        count += 1;
+    }
+    if count == 0 {
+        None
+    } else {
+        Some((nums[0], nums[1], nums[2]))
+    }
+}
+
+fn parse_next_version(manifest: &str) -> Option<(u32, u32, u32)> {
+    let needle = "\"next\"";
+    let mut offset = 0usize;
+    while let Some(rel) = manifest[offset..].find(needle) {
+        let pos = offset + rel;
+        let after = manifest[pos + needle.len()..].trim_start();
+        if let Some(rest) = after.strip_prefix(':') {
+            let rest = rest.trim_start();
+            if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                let tail = &rest[quote.len_utf8()..];
+                if let Some(end) = tail.find(quote) {
+                    if let Some(version) = parse_semver_prefix(&tail[..end]) {
+                        return Some(version);
+                    }
+                }
+            }
+        }
+        offset = pos + needle.len();
+    }
+    None
+}
+
+fn next_version_has_defaults(version: Option<(u32, u32, u32)>) -> bool {
+    version.is_some_and(|version| version >= NEXT_OPTIMIZE_DEFAULTS_SINCE)
+}
+
+fn has_route_loading_boundary(root: &Path, file: &str) -> bool {
+    let path = Path::new(file);
+    let basename = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    // loading.tsx 包裹同段 page（以及子段），不包裹同层 layout。
+    if !basename.starts_with("page.") {
+        return false;
+    }
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let directory = root.join(parent);
+    ["loading.tsx", "loading.ts", "loading.jsx", "loading.js"]
+        .iter()
+        .any(|candidate| directory.join(candidate).is_file())
+}
+
+fn is_route_file(file: &str) -> bool {
+    ["/route.ts", "/route.js", "/route.tsx", "/route.jsx"]
+        .iter()
+        .any(|suffix| file.ends_with(suffix))
+        || ["route.ts", "route.js", "route.tsx", "route.jsx"].contains(&file)
+}
+
+fn await_statement_end_line(
+    lines: &[&str],
+    line: usize,
+    col: usize,
+    scope_end: usize,
+) -> usize {
+    let mut balance = 0i32;
+    let mut saw_delimiter = false;
+    let last = scope_end.min(lines.len().saturating_sub(1));
+    for index in line..=last {
+        let chars: Vec<char> = lines[index].chars().collect();
+        let start = if index == line { col.saturating_sub(1) } else { 0 };
+        let mut quote: Option<char> = None;
+        let mut i = start;
+        while i < chars.len() {
+            let ch = chars[i];
+            if let Some(q) = quote {
+                if ch == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if ch == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if ch == '\'' || ch == '"' || ch == '`' {
+                quote = Some(ch);
+                i += 1;
+                continue;
+            }
+            if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                break;
+            }
+            match ch {
+                '(' | '[' | '{' => {
+                    balance += 1;
+                    saw_delimiter = true;
+                }
+                ')' | ']' | '}' => {
+                    balance -= 1;
+                    saw_delimiter = true;
+                }
+                ';' if balance <= 0 => return index,
+                _ => {}
+            }
+            i += 1;
+        }
+        if saw_delimiter && balance <= 0 {
+            return index;
+        }
+        if !saw_delimiter {
+            let trimmed_end = lines[index].trim_end();
+            if trimmed_end.ends_with("await")
+                || trimmed_end.ends_with('.')
+                || trimmed_end.ends_with('+')
+                || trimmed_end.ends_with('?')
+            {
+                continue;
+            }
+            return index;
+        }
+    }
+    last
+}
+
+fn await_expression_references_tainted(
+    lines: &[&str],
+    site: &AwaitSite,
+    tainted: &[String],
+    handler_end: usize,
+) -> bool {
+    if tainted.is_empty() {
+        return false;
+    }
+    let end = await_statement_end_line(lines, site.line, site.col, handler_end);
+    for index in site.line..=end {
+        let text: String = if index == site.line {
+            lines[index].chars().skip(site.col.saturating_sub(1)).collect()
+        } else {
+            lines[index].to_string()
+        };
+        if tainted.iter().any(|name| references(&text, name)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn propagate_decl_taint(trimmed: &str, tainted: &mut Vec<String>) {
+    let mut rest = trimmed;
+    let stripped = if let Some(after) = rest.strip_prefix("const ") {
+        rest = after;
+        true
+    } else if let Some(after) = rest.strip_prefix("let ") {
+        rest = after;
+        true
+    } else if let Some(after) = rest.strip_prefix("var ") {
+        rest = after;
+        true
+    } else {
+        false
+    };
+    if !stripped {
+        return;
+    }
+    let Some((lhs, rhs)) = rest.split_once('=') else {
+        return;
+    };
+    if tainted.iter().any(|name| references(rhs, name)) {
+        for name in decl_bindings(lhs) {
+            if !tainted.contains(&name) {
+                tainted.push(name);
+            }
+        }
+    }
+}
+
+struct RouteHandler {
+    start_line: usize,
+    end_line: usize,
+    span: (u32, u32),
+}
+
+fn route_handler_starts(trimmed: &str, method: &str) -> bool {
+    for prefix in ["export async function ", "export function "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if let Some(after) = rest.strip_prefix(method) {
+                let next = after.chars().next();
+                if next.is_none()
+                    || matches!(next, Some('(') | Some('<') | Some(' ') | Some('\t'))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    for prefix in ["export const ", "export let ", "export var "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if let Some(after) = rest.strip_prefix(method) {
+                let next = after.chars().next();
+                if next.is_none() || matches!(next, Some(' ') | Some('\t') | Some(':')) {
+                    if let Some(eq) = after.find('=') {
+                        let rhs = after[eq + 1..].trim_start();
+                        if rhs.starts_with("async") || rhs.starts_with("function") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn route_handlers(lines: &[&str]) -> Vec<RouteHandler> {
+    let mut handlers = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        for method in ROUTE_METHODS {
+            if route_handler_starts(trimmed, method) {
+                let end_line = function_body_end_line(lines, index);
+                let span = line_substr_span(lines, index, method)
+                    .unwrap_or_else(|| line_span(lines, index));
+                handlers.push(RouteHandler { start_line: index, end_line, span });
+                break;
+            }
+        }
+    }
+    handlers
+}
+
+fn handler_has_provable_independent_await(
+    lines: &[&str],
+    handler: &RouteHandler,
+    sites: &[&AwaitSite],
+) -> bool {
+    if sites.len() < 3 {
+        return false;
+    }
+    let mut tainted: Vec<String> = Vec::new();
+    let mut control_before = false;
+    let mut tainted_used_before = false;
+    let mut seen_awaits = 0usize;
+    for line_index in handler.start_line..=handler.end_line {
+        let line = lines.get(line_index).copied().unwrap_or("");
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let sites_here: Vec<&AwaitSite> = sites
+            .iter()
+            .copied()
+            .filter(|site| site.line == line_index)
+            .collect();
+        if !control_before && !tainted_used_before && !is_control_flow_line(trimmed) {
+            for site in &sites_here {
+                if seen_awaits > 0
+                    && !await_expression_references_tainted(lines, site, &tainted, handler.end_line)
+                {
+                    return true;
+                }
+                seen_awaits += 1;
+            }
+        } else {
+            seen_awaits += sites_here.len();
+        }
+        let refs_tainted =
+            !tainted.is_empty() && tainted.iter().any(|name| references(line, name));
+        if is_control_flow_line(trimmed) {
+            control_before = true;
+        }
+        if refs_tainted {
+            tainted_used_before = true;
+        }
+        for site in &sites_here {
+            for name in &site.bindings {
+                if !tainted.contains(name) {
+                    tainted.push(name.clone());
+                }
+            }
+        }
+        propagate_decl_taint(trimmed, &mut tainted);
+    }
+    false
+}
+
+struct RouteAnalysis {
+    handler_found: bool,
+    span: Option<(u32, u32)>,
+    waterfall: i64,
+    parallelizable_prefix: bool,
+}
+
+fn analyze_route_file(lines: &[&str]) -> RouteAnalysis {
+    let handlers = route_handlers(lines);
+    if handlers.is_empty() {
+        return RouteAnalysis {
+            handler_found: false,
+            span: None,
+            waterfall: 0,
+            parallelizable_prefix: false,
+        };
+    }
+    let all_sites = await_sites(lines);
+    let mut first_span = None;
+    let mut max_count = 0i64;
+    for handler in &handlers {
+        let sites: Vec<&AwaitSite> = all_sites
+            .iter()
+            .filter(|site| site.line >= handler.start_line && site.line <= handler.end_line)
+            .collect();
+        if first_span.is_none() {
+            first_span = Some(handler.span);
+        }
+        let count = sites.len() as i64;
+        max_count = max_count.max(count);
+        if count >= 3 && handler_has_provable_independent_await(lines, handler, &sites) {
+            return RouteAnalysis {
+                handler_found: true,
+                span: Some(handler.span),
+                waterfall: count,
+                parallelizable_prefix: true,
+            };
+        }
+    }
+    RouteAnalysis {
+        handler_found: true,
+        span: first_span,
+        waterfall: max_count,
+        parallelizable_prefix: false,
+    }
+}
+
 struct ImportEntry {
     source: String,
     span: (u32, u32),
@@ -1277,7 +1683,7 @@ fn import_entries(lines: &[&str]) -> Vec<ImportEntry> {
         let mut end = index;
         while !import_statement_complete(&statement)
             && end + 1 < lines.len()
-            && end - start < 20
+            && end - start < 500
         {
             end += 1;
             statement.push(' ');
@@ -1910,6 +2316,78 @@ mod tests {
         assert!(!is_work_line("type CartContextType = {"));
         assert!(!is_work_line("interface Props = {"));
         assert!(is_work_line("const rows = items.map((item) => item);"));
+    }
+
+    #[test]
+    fn next_version_gates_default_optimize_packages() {
+        assert_eq!(
+            parse_next_version(r#"{"dependencies":{"next":"^15.6.0-canary.60"}}"#),
+            Some((15, 6, 0))
+        );
+        assert_eq!(
+            parse_next_version(r#"{"dependencies":{"next":"13.3.2-canary.13"}}"#),
+            Some((13, 3, 2))
+        );
+        assert_eq!(
+            parse_next_version(r#"{"dependencies":{"next":"latest"}}"#),
+            None
+        );
+        assert_eq!(
+            parse_next_version(r#"{"dependencies":{"next":"workspace:*"}}"#),
+            None
+        );
+        assert!(next_version_has_defaults(Some((13, 5, 0))));
+        assert!(next_version_has_defaults(Some((15, 6, 0))));
+        assert!(!next_version_has_defaults(Some((13, 4, 19))));
+        assert!(!next_version_has_defaults(Some((13, 3, 2))));
+        assert!(!next_version_has_defaults(None));
+    }
+
+    #[test]
+    fn route_analysis_isolates_handlers_and_requires_independent_prefix() {
+        let dependent = [
+            "export async function GET() {",
+            "  const session = await auth()",
+            "  const posts = await db.post.findMany({ where: { id: session.user.id } })",
+            "  return Response.json(posts)",
+            "}",
+            "export async function POST(req: Request) {",
+            "  const session = await auth()",
+            "  if (!session) return new Response(null, { status: 401 })",
+            "  const body = await req.json()",
+            "  await db.post.create({ data: body })",
+            "  return Response.json({})",
+            "}",
+        ];
+        let analysis = analyze_route_file(&dependent);
+        assert!(!analysis.parallelizable_prefix);
+        assert_eq!(analysis.waterfall, 3);
+
+        let independent = [
+            "export async function GET() {",
+            "  const session = await auth()",
+            "  const config = await fetchConfig()",
+            "  const data = await fetchReport(session.user.id)",
+            "  return Response.json({ data, config })",
+            "}",
+        ];
+        let analysis = analyze_route_file(&independent);
+        assert!(analysis.parallelizable_prefix);
+        assert_eq!(analysis.waterfall, 3);
+
+        let guarded = [
+            "export async function PATCH(req: Request) {",
+            "  try {",
+            "    if (!(await verify(req))) return new Response(null, { status: 403 })",
+            "    const body = await req.json()",
+            "    await db.update({ data: body })",
+            "    return new Response(null, { status: 200 })",
+            "  } catch {",
+            "    return new Response(null, { status: 500 })",
+            "  }",
+            "}",
+        ];
+        assert!(!analyze_route_file(&guarded).parallelizable_prefix);
     }
 
     #[test]

@@ -227,6 +227,11 @@ fn commerce_patterns_have_real_locations_and_no_unsafe_parallel() {
         !json.contains("\"file\":\"components/layout/search/filter/dropdown.tsx\""),
         "type-only import must not be reported: {json}"
     );
+    // 同目录 loading.tsx 已是该段 page 的 Suspense 边界（但不算 layout 的边界）。
+    assert!(
+        !json.contains("\"file\":\"app/dashboard/page.tsx\""),
+        "page with sibling loading.tsx must not be reported: {json}"
+    );
     // 注释里的 "await" 不算真实 await；非 JSX 的 return ( 不算组件；跨函数作用域不构成 defer；
     // `type X = {` 不算昂贵渲染工作。
     for file in [
@@ -306,4 +311,59 @@ fn locations_prefer_fact_spans_and_mark_unlocatable_explicitly() {
         spanned_json.contains("\"location\":{\"file\":\"app/page.tsx\",\"line\":5,\"column\":3}"),
         "{spanned_json}"
     );
+}
+
+#[test]
+fn taxonomy_patterns_version_gated_loading_boundary_and_handler_isolation() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/realworld-taxonomy");
+    let output = run_in(std::env::temp_dir().as_path(), &[
+        "analyze",
+        fixture.to_str().unwrap(),
+        "--extract",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(output.status.code(), Some(0));
+    let json = stdout(&output);
+    let chunks = finding_chunks(&json);
+    assert_eq!(chunks.len(), 3, "{json}");
+    let find = |file: &str| {
+        chunks
+            .iter()
+            .find(|chunk| chunk.contains(&format!("\"file\":\"{file}\"")))
+            .unwrap_or_else(|| panic!("missing finding for {file}: {json}"))
+    };
+
+    // 同目录 loading.tsx 已覆盖 page 的 Suspense 边界 → 不报。
+    assert!(
+        !json.contains("\"file\":\"app/dashboard/page.tsx\""),
+        "page with sibling loading.tsx must not be reported: {json}"
+    );
+    // loading.tsx 不覆盖同层 layout → layout 仍报 high。
+    let layout = find("app/dashboard/layout.tsx");
+    assert!(layout.contains("\"rule\":\"react.async.suspense_boundaries\""), "{layout}");
+    assert!(layout.contains("\"severity\":\"high\""), "{layout}");
+
+    // Next 13.3.2 < 13.5：默认优化列表不生效 → barrel 降级 needs_review，不报 critical。
+    let barrel = find("components/icons.tsx");
+    assert!(barrel.contains("\"rule\":\"react.bundle.barrel_imports\""), "{barrel}");
+    assert!(barrel.contains("\"severity\":\"medium\""), "{barrel}");
+    assert!(barrel.contains("\"review\":\"needs_review\""), "{barrel}");
+    assert!(barrel.contains("next version unknown or <13.5"), "{barrel}");
+    assert!(barrel.contains("\"patch\":null"), "{barrel}");
+
+    // 不同 handler 的 await 不合并；依赖链不报 api_routes。
+    assert!(
+        !json.contains("\"file\":\"app/api/report/route.ts\""),
+        "dependent GET route must not be reported: {json}"
+    );
+    assert!(
+        !json.contains("\"file\":\"app/api/posts/route.ts\""),
+        "GET/POST must be analyzed per handler, not merged: {json}"
+    );
+    // 同 handler 内独立前缀仍能被证明并给出 critical + safe:true。
+    let independent = find("app/api/independent/route.ts");
+    assert!(independent.contains("\"rule\":\"react.async.api_routes\""), "{independent}");
+    assert!(independent.contains("\"severity\":\"critical\""), "{independent}");
+    assert!(independent.contains("\"safe\":true"), "{independent}");
 }
