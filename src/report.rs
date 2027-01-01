@@ -150,7 +150,10 @@ pub fn source_target(target: &Path, source_root: &Path) -> String {
 }
 
 pub fn normalize_target_from(target: &Path, cwd: &Path) -> String {
-    let absolute_target = if target.is_absolute() {
+    // Windows 上带根但无盘符的路径（如 `/elsewhere/tree`）`is_absolute()` 为 false，
+    // 但它并不相对 cwd；按 rooted 判定，统一走绝对路径分支。
+    let target_is_rooted = target.has_root();
+    let absolute_target = if target_is_rooted {
         lexical(target)
     } else {
         lexical(&cwd.join(target))
@@ -168,7 +171,7 @@ pub fn normalize_target_from(target: &Path, cwd: &Path) -> String {
 
     match relative {
         Some(value) if !value.is_empty() => value,
-        _ if target.is_relative() => {
+        _ if !target_is_rooted => {
             let value = to_slash(&lexical(target));
             if value.is_empty() {
                 ".".to_string()
