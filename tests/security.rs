@@ -134,6 +134,7 @@ fn rejects_windows_drive_and_unc_fact_paths() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn rejects_symlink_escape_from_source_root() {
     let target = TempDir::new();
@@ -154,6 +155,7 @@ fn rejects_symlink_escape_from_source_root() {
     assert!(!error.contains("xfast-expect"), "{error}");
 }
 
+#[cfg(unix)]
 #[test]
 fn allows_symlink_that_stays_inside_source_root() {
     let target = TempDir::new();
