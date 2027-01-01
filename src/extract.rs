@@ -5,11 +5,13 @@
 //! 缺省列落值。因此 `--extract` 的结论必须视为**近似**，不能替代
 //! `--facts` 的事实向量；实测覆盖与偏离见 REPORT.md §4。
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::scan::IGNORED_DIRS;
+
 const SOURCE_EXT: [&str; 6] = ["ts", "tsx", "js", "jsx", "mjs", "cjs"];
-const SKIP_DIRS: [&str; 5] = [".git", "node_modules", "target", "dist", "build"];
 const HEAVY_PREFIX: [&str; 3] = ["@monaco-editor/", "@react-three/", "@tiptap/"];
 const HEAVY_EXACT: [&str; 7] = [
     "monaco-editor",
@@ -40,16 +42,27 @@ const BARREL_PACKAGES: [&str; 8] = [
     "date-fns",
 ];
 
+/// 抽取阶段的降级候选：规则无法证明成立、也不应给安全建议，显式降级为 needs_review。
+#[derive(Clone)]
+pub struct Review {
+    pub rule_id: &'static str,
+    pub file: String,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+    pub reason: &'static str,
+}
+
 pub struct Extracted {
     pub facts: String,
     pub files: usize,
     pub keys: usize,
+    pub reviews: Vec<Review>,
 }
 
 pub fn extract(root: &Path) -> Extracted {
-    let mut rows: Vec<(String, &'static str, String)> = Vec::new();
+    let mut rows: Vec<(String, &'static str, String, Option<(u32, u32)>)> = Vec::new();
     for (key, value) in repo_facts(root) {
-        rows.push(("*".to_string(), key, value));
+        rows.push(("*".to_string(), key, value, None));
     }
 
     let mut sources: Vec<(String, PathBuf)> = Vec::new();
@@ -57,28 +70,33 @@ pub fn extract(root: &Path) -> Extracted {
     sources.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut keys = 0usize;
+    let mut reviews = Vec::new();
     for (relative, path) in &sources {
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
             Err(_) => continue,
         };
-        let facts = file_facts(root, relative, &text);
+        let (facts, file_reviews) = file_facts(root, relative, &text);
         keys += facts.len();
-        for (key, value) in facts {
-            rows.push((relative.clone(), key, value));
+        reviews.extend(file_reviews);
+        for (key, value, span) in facts {
+            rows.push((relative.clone(), key, value, span));
         }
     }
 
     let mut facts = String::from("# extracted by xfast --extract (heuristic/partial; not a fact vector)\n");
-    for (file, key, value) in &rows {
+    for (file, key, value, span) in &rows {
         facts.push_str(file);
         facts.push('\t');
         facts.push_str(key);
         facts.push('\t');
         facts.push_str(value);
+        if let Some((line, column)) = span {
+            let _ = write!(facts, "\t{line}\t{column}");
+        }
         facts.push('\n');
     }
-    Extracted { facts, files: sources.len(), keys }
+    Extracted { facts, files: sources.len(), keys, reviews }
 }
 
 // ---------------------------------------------------------------- repo scope
@@ -115,30 +133,40 @@ fn repo_facts(root: &Path) -> Vec<(&'static str, String)> {
 
 // ---------------------------------------------------------------- per file
 
-fn file_facts(root: &Path, file: &str, text: &str) -> Vec<(&'static str, String)> {
+type Fact = (&'static str, String, Option<(u32, u32)>);
+
+fn file_facts(root: &Path, file: &str, text: &str) -> (Vec<Fact>, Vec<Review>) {
     let lines: Vec<&str> = text.lines().collect();
-    let mut out: Vec<(&'static str, String)> = Vec::new();
-    let mut push = |key: &'static str, value: String| out.push((key, value));
+    let mut out: Vec<Fact> = Vec::new();
+    let mut push = |key: &'static str, value: String, span: Option<(u32, u32)>| {
+        out.push((key, value, span));
+    };
 
     let awaits = await_bindings(&lines);
     let await_count = count_awaits(&lines);
-    let in_loop = await_in_loop(&lines);
-    // F09：后一个 await 的实参引用**任一**更早的 await 绑定即视为有依赖（保守）。
-    let has_dependency = awaits.iter().enumerate().any(|(index, (line, _))| {
-        awaits[..index]
-            .iter()
-            .flat_map(|(_, names)| names.iter())
-            .any(|name| references(lines[*line], name))
-    });
+    let in_loop_span = await_in_loop_span(&lines);
+    let in_loop = in_loop_span.is_some();
+    let independent = await_independence(&lines, file, !in_loop, text.contains("try {"));
 
-    push("js.async.await_count", await_count.to_string());
-    push("js.await.in_loop", in_loop.to_string());
-    push("js.await.has_dependency", has_dependency.to_string());
+    let first_await = first_await_span(&lines);
+    push("js.async.await_count", await_count.to_string(), first_await);
+    push("js.await.in_loop", in_loop.to_string(), in_loop_span);
+    push(
+        "js.await.has_dependency",
+        independent.has_dependency.to_string(),
+        independent.dependency_span.or(first_await),
+    );
     push(
         "js.await.sequence_independent",
-        (await_count >= 2 && !has_dependency).to_string(),
+        independent.sequence_independent.to_string(),
+        if independent.sequence_independent { independent.spans.first().copied() } else { None },
     );
-    push("js.await.same_try_block", (await_count >= 2 && text.contains("try {")).to_string());
+    let try_span = first_substr_span(&lines, "try {");
+    push(
+        "js.await.same_try_block",
+        (await_count >= 2 && text.contains("try {")).to_string(),
+        try_span,
+    );
 
     let independent_prefix = awaits.iter().enumerate().any(|(index, (line, _))| {
         let earlier: Vec<&String> = awaits[..index].iter().flat_map(|(_, names)| names.iter()).collect();
@@ -147,12 +175,14 @@ fn file_facts(root: &Path, file: &str, text: &str) -> Vec<(&'static str, String)
     push(
         "js.await.parallelizable_prefix",
         (await_count >= 3 && independent_prefix && !in_loop).to_string(),
+        first_await,
     );
     // 近似：把「串行 await 条数」当作瀑布链长（facts-v0 F21 的绑定引用链在此按条数取上界）。
-    push("js.await.waterfall_chain_length", await_count.to_string());
+    push("js.await.waterfall_chain_length", await_count.to_string(), first_await);
 
     if let Some((index, args)) = promise_all(&lines) {
-        push("js.await.promise_all_arg_count", args.to_string());
+        let pa_span = line_substr_span(&lines, index, "Promise.all(");
+        push("js.await.promise_all_arg_count", args.to_string(), pa_span);
         let destructured = destructured_names(&lines[index]);
         let tails: Vec<usize> = awaits
             .iter()
@@ -160,113 +190,551 @@ fn file_facts(root: &Path, file: &str, text: &str) -> Vec<(&'static str, String)
             .map(|(line, _)| *line)
             .filter(|line| !destructured.iter().any(|name| references(lines[*line], name)))
             .collect();
-        push("js.await.independent_tail_count", tails.len().to_string());
-        push("js.await.promise_all_then_independent", (!tails.is_empty()).to_string());
+        push("js.await.independent_tail_count", tails.len().to_string(), pa_span);
+        push(
+            "js.await.promise_all_then_independent",
+            (!tails.is_empty()).to_string(),
+            pa_span,
+        );
     }
-    push(
-        "js.await.uses_better_all",
-        (text.contains("better-all") || prestarted_promise(&lines, &awaits)).to_string(),
-    );
+    let better_all = text.contains("better-all") || prestarted_promise(&lines, &awaits);
+    let better_span = first_substr_span(&lines, "better-all").or_else(|| {
+        let first_await = awaits.first().map(|(line, _)| *line).unwrap_or(usize::MAX);
+        lines.iter().take(first_await).enumerate().find_map(|(index, line)| {
+            let trimmed = line.trim_start();
+            (trimmed.starts_with("const ") && trimmed.contains('=') && !trimmed.contains("await"))
+                .then(|| line_span(&lines, index))
+        })
+    });
+    push("js.await.uses_better_all", better_all.to_string(), better_span);
 
-    let (order, cheap, independent) = flag_guard(&lines, &awaits);
-    push("js.await.flag_guard_order", order.to_string());
-    push("js.await.flag_guard_cheap_operand", cheap.to_string());
+    let (order, cheap, independent_operand) = flag_guard(&lines, &awaits);
+    push("js.await.flag_guard_order", order.to_string(), first_await);
+    push("js.await.flag_guard_cheap_operand", cheap.to_string(), first_await);
     push(
         "js.await.flag_guard_operand_independent",
-        independent.to_string(),
+        independent_operand.to_string(),
+        first_await,
     );
 
     let (branch_uses, guard_before_use) = defer_candidate(&lines, &awaits);
-    push("js.await.binding_branch_use_count", branch_uses.to_string());
-    push("js.await.guard_before_use", guard_before_use.to_string());
+    let defer_span = awaits.first().and_then(|(line, _)| {
+        lines.get(*line).and_then(|l| l.find("await").map(|pos| {
+            ((*line + 1) as u32, (l[..pos].chars().count() + 1) as u32)
+        }))
+    });
+    push("js.await.binding_branch_use_count", branch_uses.to_string(), defer_span);
+    push("js.await.guard_before_use", guard_before_use.to_string(), defer_span);
 
-    push("react.route.handler", route_handler(file, text).to_string());
-    push("react.file.is_root_layout", is_root_layout(file).to_string());
+    let route = route_handler(file, text);
+    let route_span = first_substr_span(&lines, "export async function GET")
+        .or_else(|| first_substr_span(&lines, "export function GET"))
+        .or_else(|| first_substr_span(&lines, "'use server'"));
+    push("react.route.handler", route.to_string(), route_span);
     push(
-        "react.component.async_server",
-        (is_async_component(text) && !text.contains("'use client'")).to_string(),
+        "react.file.is_root_layout",
+        is_root_layout(file).to_string(),
+        lines.first().map(|_| (1, 1)),
     );
-    push("react.component.awaits_before_jsx", awaits_before_jsx(&lines).to_string());
+    let async_server = is_async_component(text) && !text.contains("'use client'");
+    let async_span = first_substr_span(&lines, "async function");
+    push("react.component.async_server", async_server.to_string(), async_span);
+    push(
+        "react.component.awaits_before_jsx",
+        awaits_before_jsx(&lines).to_string(),
+        first_await,
+    );
+    let suspense_span = first_substr_span(&lines, "<Suspense");
     push(
         "react.jsx.suspense_boundary_in_file",
         text.contains("<Suspense").to_string(),
+        suspense_span,
     );
 
-    let imports = imports(&lines);
-    let barrel = imports.iter().find(|source| is_barrel(root, file, source));
-    if let Some(source) = barrel {
-        push("js.import.barrel_package", "true".to_string());
+    let import_entries = import_entries(&lines);
+    let barrel_entry = import_entries
+        .iter()
+        .find(|entry| is_barrel(root, file, &entry.source));
+    if let Some(entry) = barrel_entry {
+        push("js.import.barrel_package", "true".to_string(), Some(entry.span));
         push(
             "react.import.named_from_barrel_count",
-            named_imports(&lines, source).to_string(),
+            named_imports(&lines, &entry.source).to_string(),
+            Some(entry.span),
         );
     }
+    let heavy_entry = import_entries.iter().find(|entry| is_heavy(&entry.source));
     push(
         "react.import.heavy_static",
-        imports.iter().any(|source| is_heavy(source)).to_string(),
+        heavy_entry.is_some().to_string(),
+        heavy_entry.map(|entry| entry.span),
     );
+    let noncritical_entry = import_entries
+        .iter()
+        .find(|entry| is_noncritical(&entry.source));
     push(
         "react.import.third_party_noncritical",
-        imports.iter().any(|source| is_noncritical(source)).to_string(),
+        noncritical_entry.is_some().to_string(),
+        noncritical_entry.map(|entry| entry.span),
     );
+    let dynamic_span = first_any_substr_span(&lines, &["dynamic(", "lazy(", "import("]);
     push(
         "react.import.dynamic_wrapped",
-        (text.contains("dynamic(") || text.contains("lazy(") || text.contains("import(")).to_string(),
+        dynamic_span.is_some().to_string(),
+        dynamic_span,
     );
+    let dynamic_nonliteral_flag = dynamic_nonliteral(text);
+    let nonliteral_span = if dynamic_nonliteral_flag {
+        dynamic_nonliteral_span(&lines).or_else(|| first_substr_span(&lines, "import("))
+    } else {
+        None
+    };
     push(
         "react.import.dynamic_nonliteral",
-        dynamic_nonliteral(text).to_string(),
+        dynamic_nonliteral_flag.to_string(),
+        nonliteral_span,
     );
+    let literal_map_flag = literal_loader_map(&lines);
+    let literal_map_span = if literal_map_flag { literal_loader_span(&lines) } else { None };
     push(
         "react.import.dynamic_literal_map",
-        literal_loader_map(&lines).to_string(),
+        literal_map_flag.to_string(),
+        literal_map_span,
     );
+    let path_flag = variable_path_segment(text);
+    let path_span = if path_flag { variable_path_span(&lines) } else { None };
     push(
         "react.fs.path_variable_segment",
-        variable_path_segment(text).to_string(),
+        path_flag.to_string(),
+        path_span,
     );
 
-    push("react.component.memoized", (text.contains("= memo(")
-        || text.contains("memo(function")
-        || text.contains("React.memo("))
-        .to_string());
+    let memoized_span = first_any_substr_span(&lines, &["= memo(", "memo(function", "React.memo("]);
+    push(
+        "react.component.memoized",
+        memoized_span.is_some().to_string(),
+        memoized_span,
+    );
+    let memo_span = first_substr_span(&lines, "useMemo(");
     match memo_body(text) {
         Some(memo) => {
             let operators = operator_count(&memo.body);
             let calls = memo.body.contains('(') || memo.body.contains("new ");
-            push("react.hook.usememo", "true".to_string());
-            push("react.hook.body_operator_count", operators.to_string());
+            push("react.hook.usememo", "true".to_string(), memo_span);
+            push("react.hook.body_operator_count", operators.to_string(), memo_span);
             push(
                 "react.hook.body_primitive_result",
                 (operators >= 1 && !calls && !memo.body.contains('{')).to_string(),
+                memo_span,
             );
-            push("react.hook.deps_primitive", deps_primitive(&memo.deps).to_string());
-            push("react.hook.body_calls_function", calls.to_string());
+            push(
+                "react.hook.deps_primitive",
+                deps_primitive(&memo.deps).to_string(),
+                memo_span,
+            );
+            push("react.hook.body_calls_function", calls.to_string(), memo_span);
         }
-        None => push("react.hook.usememo", "false".to_string()),
+        None => push("react.hook.usememo", "false".to_string(), None),
     }
 
     let (expensive, work_in_usememo, render_cost) = rerender_signals(&lines);
-    push("react.component.expensive_before_early_return", expensive.to_string());
-    push("react.component.work_in_usememo", work_in_usememo.to_string());
-    push("react.component.render_cost", render_cost.to_string());
+    let work_span = expensive_work_span(&lines, expensive, work_in_usememo);
+    push(
+        "react.component.expensive_before_early_return",
+        expensive.to_string(),
+        work_span,
+    );
+    push("react.component.work_in_usememo", work_in_usememo.to_string(), work_span);
+    push("react.component.render_cost", render_cost.to_string(), work_span);
 
-    out
+    let mut reviews = Vec::new();
+    if independent.sequence_independent {
+        // 只有同 Block 内两两无引用、且无非声明形态的 await 才能证明独立 → R1 safe:true。
+    } else if let Some((line, column)) = independent.review_span {
+        if !in_loop && !text.contains("try {") {
+            reviews.push(Review {
+                rule_id: "react.async.parallel",
+                file: file.to_string(),
+                line: Some(line),
+                column: Some(column),
+                reason: "await dependency independence could not be proven",
+            });
+        }
+    }
+
+    (out, reviews)
+}
+
+// ---------------------------------------------------------------- spans & scope
+
+fn line_span(lines: &[&str], index: usize) -> (u32, u32) {
+    let indent = lines
+        .get(index)
+        .map(|line| line.chars().take_while(|c| c.is_whitespace()).count())
+        .unwrap_or(0);
+    ((index + 1) as u32, (indent + 1) as u32)
+}
+
+fn span_at(line_index: usize, char_pos: usize) -> (u32, u32) {
+    ((line_index + 1) as u32, (char_pos + 1) as u32)
+}
+
+fn first_substr_span(lines: &[&str], needle: &str) -> Option<(u32, u32)> {
+    lines.iter().enumerate().find_map(|(index, line)| {
+        line.find(needle)
+            .map(|byte_pos| span_at(index, line[..byte_pos].chars().count()))
+    })
+}
+
+fn first_any_substr_span(lines: &[&str], needles: &[&str]) -> Option<(u32, u32)> {
+    needles.iter().filter_map(|needle| first_substr_span(lines, needle)).min()
+}
+
+fn line_substr_span(lines: &[&str], index: usize, needle: &str) -> Option<(u32, u32)> {
+    lines.get(index).and_then(|line| {
+        line.find(needle)
+            .map(|byte_pos| span_at(index, line[..byte_pos].chars().count()))
+    })
+}
+
+#[derive(Clone, PartialEq)]
+enum AwaitKind {
+    Decl,
+    Return,
+    Other,
+}
+
+#[derive(Clone)]
+struct AwaitSite {
+    line: usize,
+    col: usize,
+    kind: AwaitKind,
+    bindings: Vec<String>,
+    scope: Vec<usize>,
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
+}
+
+fn decl_bindings(lhs: &str) -> Vec<String> {
+    let mut rest = lhs.trim();
+    for prefix in ["const ", "let ", "var "] {
+        if let Some(after) = rest.strip_prefix(prefix) {
+            rest = after.trim();
+            break;
+        }
+    }
+    if rest.starts_with('[') {
+        if let Some(close) = rest.find(']') {
+            return rest[1..close].split(',').filter_map(identifier).collect();
+        }
+    }
+    if rest.starts_with('{') {
+        if let Some(close) = rest.find('}') {
+            return rest[1..close]
+                .split(',')
+                .filter_map(|part| {
+                    let part = part.trim().trim_start_matches("...");
+                    let name = part.split(':').next().unwrap_or(part);
+                    identifier(name)
+                })
+                .collect();
+        }
+    }
+    identifier(rest).into_iter().collect()
+}
+
+/// 轻量词法扫描：忽略字符串与行注释，记录每个 `await` 所在行/列、绑定名与花括号作用域。
+fn await_sites(lines: &[&str]) -> Vec<AwaitSite> {
+    let mut sites = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut block_id = 0usize;
+    for (line_index, line) in lines.iter().enumerate() {
+        let chars: Vec<char> = line.chars().collect();
+        let mut quote: Option<char> = None;
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if let Some(q) = quote {
+                if ch == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if ch == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if ch == '\'' || ch == '"' || ch == '`' {
+                quote = Some(ch);
+                i += 1;
+                continue;
+            }
+            if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                break;
+            }
+            if ch == '{' {
+                block_id += 1;
+                stack.push(block_id);
+                i += 1;
+                continue;
+            }
+            if ch == '}' {
+                stack.pop();
+                i += 1;
+                continue;
+            }
+            let boundary_before = i == 0 || !is_ident_char(chars[i - 1]);
+            let keyword: String = chars[i..(i + 5).min(chars.len())].iter().collect();
+            if keyword == "await" && boundary_before {
+                let boundary_after = i + 5 >= chars.len()
+                    || !is_ident_char(chars[i + 5]);
+                if boundary_after {
+                    let prefix: String = chars[..i].iter().collect();
+                    let trimmed = prefix.trim();
+                    let (kind, bindings) = if let Some(eq) = trimmed.rfind('=') {
+                        let lhs = trimmed[..eq].trim();
+                        if lhs.starts_with("const ")
+                            || lhs.starts_with("let ")
+                            || lhs.starts_with("var ")
+                        {
+                            (AwaitKind::Decl, decl_bindings(lhs))
+                        } else if trimmed.starts_with("return") {
+                            (AwaitKind::Return, Vec::new())
+                        } else {
+                            (AwaitKind::Other, Vec::new())
+                        }
+                    } else if trimmed.starts_with("return") {
+                        (AwaitKind::Return, Vec::new())
+                    } else {
+                        (AwaitKind::Other, Vec::new())
+                    };
+                    sites.push(AwaitSite {
+                        line: line_index,
+                        col: i + 1,
+                        kind,
+                        bindings,
+                        scope: stack.clone(),
+                    });
+                    i += 5;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    sites
+}
+
+fn await_in_loop_span(lines: &[&str]) -> Option<(u32, u32)> {
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut block_id = 0usize;
+    for (line_index, line) in lines.iter().enumerate() {
+        let chars: Vec<char> = line.chars().collect();
+        let trimmed: String = chars.iter().collect();
+        let trimmed = trimmed.trim_start();
+        let loop_header = (trimmed.contains("for (")
+            || trimmed.contains("for await")
+            || trimmed.contains("while (")
+            || trimmed.contains("do {"))
+            && trimmed.contains('{');
+        let mut quote: Option<char> = None;
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if let Some(q) = quote {
+                if ch == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if ch == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if ch == '\'' || ch == '"' || ch == '`' {
+                quote = Some(ch);
+                i += 1;
+                continue;
+            }
+            if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                break;
+            }
+            if ch == '{' {
+                block_id += 1;
+                stack.push((block_id, loop_header));
+                i += 1;
+                continue;
+            }
+            if ch == '}' {
+                stack.pop();
+                i += 1;
+                continue;
+            }
+            let boundary_before = i == 0 || !is_ident_char(chars[i - 1]);
+            let keyword: String = chars[i..(i + 5).min(chars.len())].iter().collect();
+            if keyword == "await"
+                && boundary_before
+                && (i + 5 >= chars.len() || !is_ident_char(chars[i + 5]))
+                && stack.iter().any(|(_, is_loop)| *is_loop)
+            {
+                return Some(span_at(line_index, i));
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn first_await_span(lines: &[&str]) -> Option<(u32, u32)> {
+    await_sites(lines).first().map(|site| span_at(site.line, site.col - 1))
 }
 
 // ---------------------------------------------------------------- await facts
 
 fn count_awaits(lines: &[&str]) -> i64 {
-    lines
-        .iter()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .map(|line| occurrences(line, "await "))
-        .sum::<i64>()
-        + lines
-            .iter()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .map(|line| occurrences(line, "await("))
-            .sum::<i64>()
+    await_sites(lines).len() as i64
+}
+
+struct Independence {
+    sequence_independent: bool,
+    has_dependency: bool,
+    dependency_span: Option<(u32, u32)>,
+    spans: Vec<(u32, u32)>,
+    review_span: Option<(u32, u32)>,
+}
+
+/// 保守数据独立判定（R1）：
+/// - 仅同一词法块（同一花括号栈）内 >=2 个 await 才构成候选；
+/// - 后一个 await 或其中间语句引用前序 await 绑定/派生变量即视为有依赖；
+/// - 只有全部 await 为声明/末尾 return 形态、且块内无控制流与任何引用时，才证明独立；
+/// - 其余无依赖证据但无法证明的情形只产生 needs_review 候选，不给 safe 建议。
+fn await_independence(
+    lines: &[&str],
+    _file: &str,
+    _not_in_loop: bool,
+    _same_try: bool,
+) -> Independence {
+    let sites = await_sites(lines);
+    let mut groups: Vec<(Vec<usize>, Vec<&AwaitSite>)> = Vec::new();
+    for site in &sites {
+        if let Some((_, group)) = groups.iter_mut().find(|(scope, _)| *scope == site.scope) {
+            group.push(site);
+        } else {
+            groups.push((site.scope.clone(), vec![site]));
+        }
+    }
+    let mut result = Independence {
+        sequence_independent: false,
+        has_dependency: false,
+        dependency_span: None,
+        spans: Vec::new(),
+        review_span: None,
+    };
+    let mut proven: Option<Independence> = None;
+    let mut unproven_no_dep: Option<(u32, u32)> = None;
+    for (_, group) in groups {
+        if group.len() < 2 {
+            continue;
+        }
+        let first_line = group[0].line;
+        let last_line = group[group.len() - 1].line;
+        let mut derived: Vec<String> = group[0].bindings.clone();
+        let mut dependency = false;
+        let mut ambiguous = false;
+        let mut dependency_span = None;
+        let mut control_flow = false;
+        let mut unsupported = false;
+        for site in &group {
+            if !matches!(site.kind, AwaitKind::Decl | AwaitKind::Return) {
+                unsupported = true;
+            }
+            if matches!(site.kind, AwaitKind::Return) && site.line != last_line {
+                unsupported = true;
+            }
+        }
+        for line_index in (first_line + 1)..=last_line {
+            let line = lines.get(line_index).copied().unwrap_or("");
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with("//") {
+                if !trimmed.starts_with("return")
+                    && (trimmed.starts_with("if ")
+                        || trimmed.starts_with("if(")
+                        || trimmed.starts_with("for ")
+                        || trimmed.starts_with("for(")
+                        || trimmed.starts_with("while ")
+                        || trimmed.starts_with("while(")
+                        || trimmed.starts_with("switch ")
+                        || trimmed.starts_with("switch(")
+                        || trimmed.starts_with("try")
+                        || trimmed.starts_with("catch"))
+                {
+                    control_flow = true;
+                }
+                if derived.iter().any(|name| references(line, name)) {
+                    let is_await_line = group.iter().any(|site| site.line == line_index);
+                    let is_decl = trimmed.starts_with("const ")
+                        || trimmed.starts_with("let ")
+                        || trimmed.starts_with("var ");
+                    if is_await_line || is_decl {
+                        dependency = true;
+                        if dependency_span.is_none() {
+                            dependency_span = Some(line_span(lines, line_index));
+                        }
+                    } else {
+                        ambiguous = true;
+                    }
+                }
+            }
+            for site in group.iter().filter(|site| site.line == line_index) {
+                if !site.bindings.is_empty() {
+                    for name in &site.bindings {
+                        if !derived.contains(name) {
+                            derived.push(name.clone());
+                        }
+                    }
+                } else if site.kind == AwaitKind::Return {
+                    // return await 不产生新绑定，但后续语句（若有）引用旧绑定时已由行扫描捕获。
+                }
+            }
+        }
+        let first_span = span_at(group[0].line, group[0].col - 1);
+        if dependency {
+            result.has_dependency = true;
+            if result.dependency_span.is_none() {
+                result.dependency_span = dependency_span.or(Some(first_span));
+            }
+            continue;
+        }
+        if !unsupported && !control_flow && !ambiguous {
+            if proven.is_none() {
+                proven = Some(Independence {
+                    sequence_independent: true,
+                    has_dependency: false,
+                    dependency_span: None,
+                    spans: group
+                        .iter()
+                        .map(|site| span_at(site.line, site.col - 1))
+                        .collect(),
+                    review_span: None,
+                });
+            }
+            continue;
+        }
+        if unproven_no_dep.is_none() {
+            unproven_no_dep = Some(first_span);
+        }
+    }
+    if let Some(proven) = proven {
+        return proven;
+    }
+    if !result.has_dependency {
+        result.review_span = unproven_no_dep;
+    }
+    result
 }
 
 /// `const x = await ...` / `const [a, b] = await Promise.all(...)` 的绑定名。
@@ -310,34 +778,6 @@ fn await_bindings(lines: &[&str]) -> Vec<(usize, Vec<String>)> {
         }
     }
     out
-}
-
-fn await_in_loop(lines: &[&str]) -> bool {
-    let mut loops: Vec<usize> = Vec::new();
-    let mut depth = 0usize;
-    for line in lines {
-        let trimmed = line.trim_start();
-        let opens_loop = (trimmed.contains("for (")
-            || trimmed.contains("for await")
-            || trimmed.contains("while (")
-            || trimmed.contains("do {"))
-            && trimmed.contains('{');
-        if !loops.is_empty() && trimmed.contains("await ") {
-            return true;
-        }
-        depth += occurrences(line, "{") as usize;
-        if opens_loop {
-            loops.push(depth);
-        }
-        let closes = occurrences(line, "}") as usize;
-        for _ in 0..closes {
-            depth = depth.saturating_sub(1);
-            if loops.last() == Some(&(depth + 1)) {
-                loops.pop();
-            }
-        }
-    }
-    false
 }
 
 fn promise_all(lines: &[&str]) -> Option<(usize, usize)> {
@@ -474,24 +914,103 @@ fn awaits_before_jsx(lines: &[&str]) -> bool {
     }
 }
 
-fn imports(lines: &[&str]) -> Vec<String> {
+struct ImportEntry {
+    source: String,
+    span: (u32, u32),
+}
+
+fn import_entries(lines: &[&str]) -> Vec<ImportEntry> {
     let mut out = Vec::new();
-    for line in lines {
+    for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if !trimmed.starts_with("import ") {
             continue;
         }
+        let span = line_span(lines, index);
         if let Some((_, rest)) = trimmed.split_once("from ") {
             if let Some(source) = quoted(rest) {
-                out.push(source);
+                out.push(ImportEntry { source, span });
             }
         } else if let Some(start) = trimmed.find("import \"") {
             if let Some(source) = quoted(&trimmed[start + "import ".len()..]) {
-                out.push(source);
+                out.push(ImportEntry { source, span });
             }
         }
     }
     out
+}
+
+fn dynamic_nonliteral_span(lines: &[&str]) -> Option<(u32, u32)> {
+    for (index, line) in lines.iter().enumerate() {
+        if dynamic_nonliteral(line) {
+            if let Some(pos) = line.find("import(") {
+                return Some(span_at(index, line[..pos].chars().count()));
+            }
+        }
+    }
+    None
+}
+
+fn literal_loader_span(lines: &[&str]) -> Option<(u32, u32)> {
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let has_arrow_import = trimmed.contains("=>") && trimmed.contains("import(");
+        let keyed = trimmed
+            .split_once(':')
+            .map(|(key, _)| {
+                !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '\'')
+            })
+            .unwrap_or(false);
+        if has_arrow_import && keyed {
+            let pos = line.find("import(").or_else(|| line.find("=>")).unwrap_or(0);
+            return Some(span_at(index, line[..pos].chars().count()));
+        }
+    }
+    None
+}
+
+fn variable_path_span(lines: &[&str]) -> Option<(u32, u32)> {
+    for (index, line) in lines.iter().enumerate() {
+        if variable_path_segment(line) {
+            let markers = ["path.join(", "path.resolve(", "fs.readFile(", "fs.readFileSync("];
+            let pos = markers.iter().filter_map(|marker| line.find(marker)).min().unwrap_or(0);
+            return Some(span_at(index, line[..pos].chars().count()));
+        }
+    }
+    None
+}
+
+fn expensive_work_span(lines: &[&str], expensive: bool, work_in_usememo: bool) -> Option<(u32, u32)> {
+    let memo_range = memo_line_range(lines);
+    let guard_line = lines.iter().enumerate().position(|(index, line)| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("if (") && trimmed.contains("return") && !inside(&memo_range, index)
+    });
+    let guard = guard_line.unwrap_or(lines.len());
+    let mut candidate = None;
+    for (index, line) in lines.iter().enumerate() {
+        if index >= guard || !is_work_line(line) {
+            continue;
+        }
+        if expensive && !inside(&memo_range, index) {
+            candidate = Some(line_span(lines, index));
+            break;
+        }
+        if work_in_usememo && inside(&memo_range, index) {
+            candidate = Some(line_span(lines, index));
+            break;
+        }
+    }
+    candidate.or_else(|| {
+        lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| is_work_line(line))
+            .map(|(index, _)| line_span(lines, index))
+    })
 }
 
 fn is_barrel(root: &Path, file: &str, source: &str) -> bool {
@@ -786,7 +1305,7 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) {
         let name = entry.file_name().to_string_lossy().into_owned();
         match entry.file_type() {
             Ok(kind) if kind.is_dir() => {
-                if !SKIP_DIRS.contains(&name.as_str()) {
+                if !IGNORED_DIRS.contains(&name.as_str()) {
                     walk(root, &path, files);
                 }
             }
@@ -990,5 +1509,29 @@ mod tests {
             top_level_split("a, fn(b, c), d", ','),
             vec!["a".to_string(), "fn(b, c)".to_string(), "d".to_string()]
         );
+    }
+
+    #[test]
+    fn independence_requires_same_block_and_no_derived_dependency() {
+        let independent =
+            "export async function f() {\n  const a = await one()\n  const b = await two()\n}\n";
+        let lines: Vec<&str> = independent.lines().collect();
+        let result = await_independence(&lines, "a.ts", true, false);
+        assert!(result.sequence_independent);
+        assert!(!result.has_dependency);
+        assert_eq!(result.spans.first(), Some(&(2, 13)));
+
+        let derived = "export async function f() {\n  const page = await getPage()\n  const title = page.title\n  return await render({ title })\n}\n";
+        let lines: Vec<&str> = derived.lines().collect();
+        let result = await_independence(&lines, "a.ts", true, false);
+        assert!(!result.sequence_independent);
+        assert!(result.has_dependency);
+
+        let cross_function = "async function a() {\n  const x = await one()\n}\nasync function b() {\n  const y = await two()\n}\n";
+        let lines: Vec<&str> = cross_function.lines().collect();
+        let result = await_independence(&lines, "a.ts", true, false);
+        assert!(!result.sequence_independent);
+        assert!(!result.has_dependency);
+        assert!(result.review_span.is_none());
     }
 }

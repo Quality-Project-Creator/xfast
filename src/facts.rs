@@ -14,11 +14,13 @@ pub const REPO_SCOPE: &str = "*";
 
 pub struct Store {
     m: BTreeMap<(String, String), Val>,
+    spans: BTreeMap<(String, String), (u32, u32)>,
 }
 
 impl Store {
     pub fn parse(text: &str) -> Store {
         let mut m = BTreeMap::new();
+        let mut spans = BTreeMap::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -37,9 +39,19 @@ impl Store {
                     Err(_) => intern(v),
                 },
             };
-            m.insert((f.to_string(), k.to_string()), val);
+            let key = (f.to_string(), k.to_string());
+            if let (Some(line), Some(column)) = (it.next(), it.next()) {
+                if let (Ok(line), Ok(column)) =
+                    (line.trim().parse::<u32>(), column.trim().parse::<u32>())
+                {
+                    if line >= 1 && column >= 1 {
+                        spans.insert(key.clone(), (line, column));
+                    }
+                }
+            }
+            m.insert(key, val);
         }
-        Store { m }
+        Store { m, spans }
     }
 
     pub fn get(&self, file: &str, key: &str) -> Val {
@@ -50,6 +62,13 @@ impl Store {
             return *v;
         }
         default_of(key)
+    }
+
+    /// 可选事实 span（facts.tsv 第 4/5 列：1 基 line/column）；缺失返回 None。
+    pub fn span(&self, file: &str, key: &str) -> Option<(u32, u32)> {
+        self.spans
+            .get(&(file.to_string(), key.to_string()))
+            .copied()
     }
 
     /// 事实里出现过的文件（不含 `*` 作用域），BTreeSet 顺序 = 字节序，保证确定性。
@@ -131,5 +150,15 @@ mod tests {
     fn unknown_enum_value_falls_back() {
         assert_eq!(intern("svelte"), Val::S("unknown"));
         assert_eq!(intern("next"), Val::S("next"));
+    }
+
+    #[test]
+    fn parses_optional_line_column_spans() {
+        let store = Store::parse(
+            "a.ts\tjs.await.sequence_independent\ttrue\t12\t5\nb.ts\tjs.async.await_count\t3\t0\t0\n",
+        );
+        assert_eq!(store.span("a.ts", "js.await.sequence_independent"), Some((12, 5)));
+        assert_eq!(store.span("b.ts", "js.async.await_count"), None);
+        assert_eq!(store.span("a.ts", "missing"), None);
     }
 }

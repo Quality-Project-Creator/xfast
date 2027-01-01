@@ -6,7 +6,17 @@ use std::path::{Path, PathBuf};
 
 use crate::sha256::Sha256;
 
-const SKIP_DIRS: [&str; 3] = [".git", "target", "node_modules"];
+/// 扫描与抽取统一忽略的构建/依赖目录（确定性固定集合）。
+pub const IGNORED_DIRS: [&str; 8] = [
+    ".next",
+    "node_modules",
+    "dist",
+    "build",
+    "target",
+    "out",
+    ".git",
+    "coverage",
+];
 
 pub fn digest(root: &Path) -> io::Result<[u8; 32]> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
@@ -33,7 +43,7 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) -> io::Resu
         if file_type.is_dir() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if SKIP_DIRS.contains(&name.as_ref()) {
+            if IGNORED_DIRS.contains(&name.as_ref()) {
                 continue;
             }
             walk(root, &path, files)?;
@@ -107,5 +117,21 @@ mod tests {
         fs::write(first.0.join("x"), b"same").unwrap();
         fs::write(second.0.join("x"), b"same").unwrap();
         assert_eq!(digest(&first.0).unwrap(), digest(&second.0).unwrap());
+    }
+
+    #[test]
+    fn digest_ignores_all_build_artifact_directories() {
+        let clean = TempTree::new();
+        fs::create_dir_all(clean.0.join("src")).unwrap();
+        fs::write(clean.0.join("src/a.ts"), b"export const a = 1;\n").unwrap();
+        let built = TempTree::new();
+        fs::create_dir_all(built.0.join("src")).unwrap();
+        fs::write(built.0.join("src/a.ts"), b"export const a = 1;\n").unwrap();
+        for dir in IGNORED_DIRS {
+            let artifact = built.0.join(dir).join("chunk.js");
+            fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+            fs::write(&artifact, b"const x = await one(); const y = await two();\n").unwrap();
+        }
+        assert_eq!(digest(&clean.0).unwrap(), digest(&built.0).unwrap());
     }
 }

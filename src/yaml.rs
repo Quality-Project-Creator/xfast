@@ -3,7 +3,6 @@
 //! findings/suppressed 文案（与规则引擎黄金样本逐字节一致）。
 
 use crate::report::{Report, LEDGER_PATH};
-use crate::rules::Auto;
 
 pub fn render(report: &Report) -> String {
     let mut out = String::new();
@@ -38,19 +37,31 @@ pub fn render(report: &Report) -> String {
             let rule = finding.rule;
             out.push_str(&format!("  - id: F-{:03}\n", n + 1));
             out.push_str(&format!("    rule: {}\n", yaml_str(rule.id)));
-            out.push_str(&format!("    severity: {}\n", rule.sev));
+            out.push_str(&format!("    severity: {}\n", finding.severity()));
             out.push_str(&format!("    impact_source: {}\n", yaml_str(&rule.impact_source())));
-            out.push_str(&format!("    confidence: {}\n", confidence(rule.confidence)));
+            out.push_str(&format!("    confidence: {}\n", confidence(finding.confidence())));
             out.push_str("    location:\n");
             out.push_str(&format!("      file: {}\n", yaml_str(&finding.file)));
-            out.push_str(&format!("      line: {}\n", finding.line));
-            out.push_str(&format!("      column: {}\n", finding.column));
+            match (finding.line, finding.column) {
+                (Some(line), Some(column)) => {
+                    out.push_str(&format!("      line: {line}\n"));
+                    out.push_str(&format!("      column: {column}\n"));
+                }
+                _ => {
+                    out.push_str("      line: null\n");
+                    out.push_str("      column: null\n");
+                    out.push_str("      locatable: false\n");
+                }
+            }
             out.push_str("    evidence:\n");
             out.push_str(&format!("      fact: {}\n", yaml_str(rule.evidence_fact())));
-            out.push_str(&format!("      detail: {}\n", yaml_str(rule.evidence_detail)));
+            out.push_str(&format!(
+                "      detail: {}\n",
+                yaml_str(finding.evidence_detail())
+            ));
             out.push_str(&format!("    decision_path: [{}]\n", join_ids(&finding.path)));
             out.push_str(&format!("    recommendation: {}\n", yaml_str(rule.recommendation)));
-            match rule.template {
+            match finding.patch() {
                 Some((template, safe)) => {
                     out.push_str("    patch:\n");
                     out.push_str(&format!("      id: P-{:03}\n", n + 1));
@@ -60,8 +71,12 @@ pub fn render(report: &Report) -> String {
                 }
                 None => out.push_str("    patch: null\n"),
             }
-            if rule.auto == Auto::Advisory {
+            if finding.advisory() {
                 out.push_str("    advisory: true\n");
+            }
+            if let Some(reason) = finding.review_reason {
+                out.push_str("    review: needs_review\n");
+                out.push_str(&format!("    review_reason: {}\n", yaml_str(reason)));
             }
         }
     }
@@ -98,8 +113,17 @@ pub fn render(report: &Report) -> String {
             out.push_str(&format!("  - rule: {}\n", yaml_str(entry.rule.id)));
             out.push_str("    location:\n");
             out.push_str(&format!("      file: {}\n", yaml_str(&entry.file)));
-            out.push_str(&format!("      line: {}\n", entry.line));
-            out.push_str(&format!("      column: {}\n", entry.column));
+            match (entry.line, entry.column) {
+                (Some(line), Some(column)) => {
+                    out.push_str(&format!("      line: {line}\n"));
+                    out.push_str(&format!("      column: {column}\n"));
+                }
+                _ => {
+                    out.push_str("      line: null\n");
+                    out.push_str("      column: null\n");
+                    out.push_str("      locatable: false\n");
+                }
+            }
             out.push_str(&format!("    reason: {}\n", yaml_str(entry.reason)));
             out.push_str(&format!("    overruled_by: {}\n", yaml_str(entry.overruled_by)));
         }

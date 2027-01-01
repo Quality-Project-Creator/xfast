@@ -428,28 +428,35 @@ pub fn render(report: &Report) -> String {
         out.push_str(",\"rule\":");
         out.push_str(&escape(rule.id));
         out.push_str(",\"severity\":");
-        out.push_str(&escape(rule.sev));
+        out.push_str(&escape(finding.severity()));
         out.push_str(",\"impact_source\":");
         out.push_str(&escape(&rule.impact_source()));
         out.push_str(",\"confidence\":");
-        out.push_str(&format!("{}", rule.confidence));
+        out.push_str(&format!("{}", finding.confidence()));
         out.push_str(",\"location\":{\"file\":");
         out.push_str(&escape(&finding.file));
-        out.push_str(",\"line\":");
-        out.push_str(&finding.line.to_string());
-        out.push_str(",\"column\":");
-        out.push_str(&finding.column.to_string());
+        match (finding.line, finding.column) {
+            (Some(line), Some(column)) => {
+                out.push_str(",\"line\":");
+                out.push_str(&line.to_string());
+                out.push_str(",\"column\":");
+                out.push_str(&column.to_string());
+            }
+            _ => {
+                out.push_str(",\"line\":null,\"column\":null,\"locatable\":false");
+            }
+        }
         out.push_str("},\"evidence\":{\"fact\":");
         out.push_str(&escape(rule.evidence_fact()));
         out.push_str(",\"detail\":");
-        out.push_str(&escape(rule.evidence_detail));
+        out.push_str(&escape(finding.evidence_detail()));
         out.push_str("},\"decision_path\":[");
         let path: Vec<String> = finding.path.iter().map(|id| id.to_string()).collect();
         out.push_str(&path.join(","));
         out.push_str("],\"recommendation\":");
         out.push_str(&escape(rule.recommendation));
         out.push_str(",\"patch\":");
-        match rule.template {
+        match finding.patch() {
             Some((template, safe)) => {
                 out.push_str(&format!(
                     "{{\"id\":\"P-{:03}\",\"kind\":\"rewrite\",\"template\":{},\"safe\":{}}}",
@@ -461,8 +468,12 @@ pub fn render(report: &Report) -> String {
             None => out.push_str("null"),
         }
         // advisory 只在 true 时输出（与 YAML 黄金一致；省略即默认 false，C-1 可选键）。
-        if rule.auto == crate::rules::Auto::Advisory {
+        if finding.advisory() {
             out.push_str(",\"advisory\":true");
+        }
+        if let Some(reason) = finding.review_reason {
+            out.push_str(",\"review\":\"needs_review\",\"review_reason\":");
+            out.push_str(&escape(reason));
         }
         out.push('}');
     }
@@ -495,10 +506,17 @@ pub fn render(report: &Report) -> String {
         out.push_str(&escape(entry.rule.id));
         out.push_str(",\"location\":{\"file\":");
         out.push_str(&escape(&entry.file));
-        out.push_str(",\"line\":");
-        out.push_str(&entry.line.to_string());
-        out.push_str(",\"column\":");
-        out.push_str(&entry.column.to_string());
+        match (entry.line, entry.column) {
+            (Some(line), Some(column)) => {
+                out.push_str(",\"line\":");
+                out.push_str(&line.to_string());
+                out.push_str(",\"column\":");
+                out.push_str(&column.to_string());
+            }
+            _ => {
+                out.push_str(",\"line\":null,\"column\":null,\"locatable\":false");
+            }
+        }
         out.push_str("},\"reason\":");
         out.push_str(&escape(entry.reason));
         out.push_str(",\"overruled_by\":");

@@ -347,16 +347,56 @@ fn walk(rule: &Rule, ri: usize, store: &Store, file: &str) -> (bool, Vec<u32>) {
 pub struct Finding {
     pub rule: &'static Rule,
     pub file: String,
-    pub line: u32,
-    pub column: u32,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
     pub path: Vec<u32>,
+    /// 规则无法可靠判定时的显式降级标记（needs_review + 原因）。
+    pub review_reason: Option<&'static str>,
+}
+
+impl Finding {
+    pub fn severity(&self) -> &'static str {
+        if self.review_reason.is_some() {
+            "medium"
+        } else {
+            self.rule.sev
+        }
+    }
+
+    pub fn confidence(&self) -> f64 {
+        if self.review_reason.is_some() {
+            0.5
+        } else {
+            self.rule.confidence
+        }
+    }
+
+    pub fn advisory(&self) -> bool {
+        self.rule.auto == Auto::Advisory || self.review_reason.is_some()
+    }
+
+    pub fn evidence_detail(&self) -> &'static str {
+        if self.review_reason.is_some() {
+            "needs review: await dependency independence could not be proven"
+        } else {
+            self.rule.evidence_detail
+        }
+    }
+
+    pub fn patch(&self) -> Option<(&'static str, bool)> {
+        if self.review_reason.is_some() {
+            None
+        } else {
+            self.rule.template
+        }
+    }
 }
 
 pub struct Suppressed {
     pub rule: &'static Rule,
     pub file: String,
-    pub line: u32,
-    pub column: u32,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
     pub reason: &'static str,
     pub overruled_by: &'static str,
 }
@@ -408,42 +448,61 @@ fn validate_fact_path(file: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 锚点注释定位：目标行 = 锚点行 + 1（fixture §6 A-锚点）。
+/// 定位优先级：事实自带真实 span → 锚点注释（锚点行 + 1）→ 不可定位（None）。
 /// 读盘前先做路径校验；文件存在时 canonicalize 并确认仍在 `source_root` 内（防符号链接逃逸）。
-fn locate(source_root: &Path, file: &str, rule_id: &str) -> Result<(u32, u32), String> {
+fn locate(
+    source_root: &Path,
+    store: &Store,
+    file: &str,
+    rule: &Rule,
+) -> Result<Option<(u32, u32)>, String> {
     validate_fact_path(file)?;
     let candidate = source_root.join(file);
-    if fs::symlink_metadata(&candidate).is_err() {
-        // 文件不存在（或不可访问）：不读盘，退回缺省锚点。
-        return Ok((1, 1));
+    let exists = fs::symlink_metadata(&candidate).is_ok();
+    if exists {
+        let root = fs::canonicalize(source_root).map_err(|error| {
+            format!(
+                "E-CLI-FACTS-INVALID cannot resolve source root {}: {error}",
+                safe_path(&source_root.display().to_string())
+            )
+        })?;
+        let resolved = fs::canonicalize(&candidate).map_err(|error| {
+            format!(
+                "E-CLI-FACTS-INVALID cannot resolve fact path {}: {error}",
+                safe_path(file)
+            )
+        })?;
+        if !resolved.starts_with(&root) {
+            return Err(format!(
+                "E-CLI-FACTS-INVALID fact path {} escapes source root",
+                safe_path(file)
+            ));
+        }
     }
-    let root = fs::canonicalize(source_root).map_err(|error| {
-        format!(
-            "E-CLI-FACTS-INVALID cannot resolve source root {}: {error}",
-            safe_path(&source_root.display().to_string())
-        )
-    })?;
-    let resolved = fs::canonicalize(&candidate).map_err(|error| {
-        format!(
-            "E-CLI-FACTS-INVALID cannot resolve fact path {}: {error}",
-            safe_path(file)
-        )
-    })?;
-    if !resolved.starts_with(&root) {
-        return Err(format!(
-            "E-CLI-FACTS-INVALID fact path {} escapes source root",
-            safe_path(file)
-        ));
+    for condition in rule.preds {
+        if let Some((line, column)) = store.span(file, condition.key) {
+            if line >= 1 && column >= 1 {
+                return Ok(Some((line, column)));
+            }
+        }
     }
+    if !exists {
+        // 文件不存在且无事实 span：不读盘，显式标记为不可定位。
+        return Ok(None);
+    }
+    let resolved = match fs::canonicalize(&candidate) {
+        Ok(path) => path,
+        Err(_) => return Ok(None),
+    };
     let body = match fs::read_to_string(&resolved) {
         Ok(t) => t,
-        Err(_) => return Ok((1, 1)),
+        Err(_) => return Ok(None),
     };
     let lines: Vec<&str> = body.lines().collect();
     let mut anchor: Option<usize> = None;
     for (idx, l) in lines.iter().enumerate() {
         if l.contains("xfast-expect:") || l.contains("xfast-expect-suppressed:") {
-            if l.contains(rule_id) {
+            if l.contains(rule.id) {
                 anchor = Some(idx);
                 if l.contains("xfast-expect:") {
                     break;
@@ -451,18 +510,29 @@ fn locate(source_root: &Path, file: &str, rule_id: &str) -> Result<(u32, u32), S
             }
         }
     }
-    let a = anchor.unwrap_or(0);
-    let target = (a + 1).min(lines.len().saturating_sub(1));
+    let anchor = match anchor {
+        Some(idx) => idx,
+        None => return Ok(None),
+    };
+    let target = (anchor + 1).min(lines.len().saturating_sub(1));
     let col = lines
         .get(target)
         .map(|l| (l.len() - l.trim_start().len()) as u32 + 1)
         .unwrap_or(1);
-    Ok((target as u32 + 1, col))
+    Ok(Some((target as u32 + 1, col)))
 }
 
 pub fn collect(
     source_root: &Path,
     store: &Store,
+) -> Result<(Vec<Finding>, Vec<Suppressed>), String> {
+    collect_with_reviews(source_root, store, &[])
+}
+
+pub fn collect_with_reviews(
+    source_root: &Path,
+    store: &Store,
+    reviews: &[crate::extract::Review],
 ) -> Result<(Vec<Finding>, Vec<Suppressed>), String> {
     let files: BTreeSet<String> = store.files().into_iter().collect();
     // 先对所有事实路径做词法校验，非法输入在任何读盘之前就拒绝。
@@ -478,8 +548,15 @@ pub fn collect(
             if !hit {
                 continue;
             }
-            let (line, column) = locate(source_root, &file, rule.id)?;
-            per_file.push(Finding { rule, file: file.clone(), line, column, path });
+            let location = locate(source_root, store, &file, rule)?;
+            per_file.push(Finding {
+                rule,
+                file: file.clone(),
+                line: location.map(|(line, _)| line),
+                column: location.map(|(_, column)| column),
+                path,
+                review_reason: None,
+            });
         }
         // memoization 冲突组（A5/CR-008）：R12 胜出，R11 进 suppressed。
         let r12 = per_file
@@ -499,8 +576,47 @@ pub fn collect(
         }
         findings.append(&mut per_file);
     }
-    findings.sort_by(|x, y| (&x.file, x.line, x.rule.id).cmp(&(&y.file, y.line, y.rule.id)));
-    suppressed.sort_by(|x, y| (&x.file, x.line, x.rule.id).cmp(&(&y.file, y.line, y.rule.id)));
+    for review in reviews {
+        let Some((ri, rule)) = RULES
+            .iter()
+            .enumerate()
+            .find(|(_, rule)| rule.id == review.rule_id)
+        else {
+            continue;
+        };
+        if findings
+            .iter()
+            .any(|finding| finding.file == review.file && finding.rule.id == rule.id)
+        {
+            continue;
+        }
+        validate_fact_path(&review.file)?;
+        let (_, path) = walk(rule, ri, store, &review.file);
+        let (line, column) = match (review.line, review.column) {
+            (Some(line), Some(column)) => (Some(line), Some(column)),
+            _ => {
+                let location = locate(source_root, store, &review.file, rule)?;
+                (
+                    location.map(|(line, _)| line),
+                    location.map(|(_, column)| column),
+                )
+            }
+        };
+        findings.push(Finding {
+            rule,
+            file: review.file.clone(),
+            line,
+            column,
+            path,
+            review_reason: Some(review.reason),
+        });
+    }
+    findings.sort_by(|x, y| {
+        (&x.file, x.line.unwrap_or(0), x.rule.id).cmp(&(&y.file, y.line.unwrap_or(0), y.rule.id))
+    });
+    suppressed.sort_by(|x, y| {
+        (&x.file, x.line.unwrap_or(0), x.rule.id).cmp(&(&y.file, y.line.unwrap_or(0), y.rule.id))
+    });
     Ok((findings, suppressed))
 }
 

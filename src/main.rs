@@ -127,8 +127,9 @@ fn build_report(args: &cli::AnalyzeArgs) -> Result<report::Report, (i32, String)
                     extracted.files, extracted.keys
                 );
                 let store = facts::Store::parse(&extracted.facts);
-                let (findings, suppressed) = rules::collect(&source_root, &store)
-                    .map_err(|message| (EXIT_UNAVAILABLE, message))?;
+                let (findings, suppressed) =
+                    rules::collect_with_reviews(&source_root, &store, &extracted.reviews)
+                        .map_err(|message| (EXIT_UNAVAILABLE, message))?;
                 let mut report = report::build_facts(
                     report::source_target(&args.target, &source_root),
                     run_digest(&extracted.facts),
@@ -202,7 +203,7 @@ fn exceeds(threshold: cli::FailOn, report: &report::Report) -> bool {
         && report
             .findings
             .iter()
-            .any(|finding| severity_rank(finding.rule.sev) >= threshold)
+            .any(|finding| severity_rank(finding.severity()) >= threshold)
 }
 
 fn severity_rank(severity: &str) -> u8 {

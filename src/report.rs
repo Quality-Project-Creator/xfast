@@ -113,7 +113,7 @@ impl Report {
         let mut counts = [("critical", 0usize), ("high", 0), ("medium", 0), ("low", 0)];
         for finding in &self.findings {
             for slot in counts.iter_mut() {
-                if slot.0 == finding.rule.sev {
+                if slot.0 == finding.severity() {
                     slot.1 += 1;
                 }
             }
@@ -125,9 +125,9 @@ impl Report {
         if self.findings.is_empty() {
             return "none";
         }
-        if self.findings.iter().any(|f| f.rule.sev == "critical") {
+        if self.findings.iter().any(|f| f.severity() == "critical") {
             "high"
-        } else if self.findings.iter().any(|f| f.rule.sev == "high") {
+        } else if self.findings.iter().any(|f| f.severity() == "high") {
             "medium"
         } else {
             "low"
