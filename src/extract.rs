@@ -41,6 +41,88 @@ const BARREL_PACKAGES: [&str; 8] = [
     "lodash",
     "date-fns",
 ];
+/// Next.js 15 `experimental.optimizePackageImports` 默认列表（源码
+/// `next/dist/server/config.js`，含 `modularizeImports` 默认的 `lodash`）。
+/// 这些包在 Next 15 中已按成员改写导入，不应再报 barrel_imports。
+const NEXT_DEFAULT_OPTIMIZED: [&str; 75] = [
+    "lucide-react",
+    "date-fns",
+    "lodash-es",
+    "ramda",
+    "antd",
+    "react-bootstrap",
+    "ahooks",
+    "@ant-design/icons",
+    "@headlessui/react",
+    "@headlessui-float/react",
+    "@heroicons/react/20/solid",
+    "@heroicons/react/24/solid",
+    "@heroicons/react/24/outline",
+    "@visx/visx",
+    "@tremor/react",
+    "rxjs",
+    "@mui/material",
+    "@mui/icons-material",
+    "recharts",
+    "react-use",
+    "effect",
+    "@effect/schema",
+    "@effect/platform",
+    "@effect/platform-node",
+    "@effect/platform-browser",
+    "@effect/platform-bun",
+    "@effect/sql",
+    "@effect/sql-mssql",
+    "@effect/sql-mysql2",
+    "@effect/sql-pg",
+    "@effect/sql-sqlite-node",
+    "@effect/sql-sqlite-bun",
+    "@effect/sql-sqlite-wasm",
+    "@effect/sql-sqlite-react-native",
+    "@effect/rpc",
+    "@effect/rpc-http",
+    "@effect/typeclass",
+    "@effect/experimental",
+    "@effect/opentelemetry",
+    "@material-ui/core",
+    "@material-ui/icons",
+    "@tabler/icons-react",
+    "mui-core",
+    "react-icons/ai",
+    "react-icons/bi",
+    "react-icons/bs",
+    "react-icons/cg",
+    "react-icons/ci",
+    "react-icons/di",
+    "react-icons/fa",
+    "react-icons/fa6",
+    "react-icons/fc",
+    "react-icons/fi",
+    "react-icons/gi",
+    "react-icons/go",
+    "react-icons/gr",
+    "react-icons/hi",
+    "react-icons/hi2",
+    "react-icons/im",
+    "react-icons/io",
+    "react-icons/io5",
+    "react-icons/lia",
+    "react-icons/lib",
+    "react-icons/lu",
+    "react-icons/md",
+    "react-icons/pi",
+    "react-icons/ri",
+    "react-icons/rx",
+    "react-icons/si",
+    "react-icons/sl",
+    "react-icons/tb",
+    "react-icons/tfi",
+    "react-icons/ti",
+    "react-icons/vsc",
+    "react-icons/wi",
+];
+const BARREL_REVIEW_REASON: &str =
+    "barrel package may be optimized by framework defaults; verify before acting";
 
 /// 抽取阶段的降级候选：规则无法证明成立、也不应给安全建议，显式降级为 needs_review。
 #[derive(Clone)]
@@ -61,7 +143,19 @@ pub struct Extracted {
 
 pub fn extract(root: &Path) -> Extracted {
     let mut rows: Vec<(String, &'static str, String, Option<(u32, u32)>)> = Vec::new();
-    for (key, value) in repo_facts(root) {
+    let repo_rows = repo_facts(root);
+    let framework = repo_rows
+        .iter()
+        .find(|(key, _)| *key == "repo.build.framework")
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let optimize_packages = repo_rows
+        .iter()
+        .find(|(key, _)| *key == "repo.build.optimize_package_imports")
+        .map(|(_, value)| value == "true")
+        .unwrap_or(false);
+    for (key, value) in repo_rows {
         rows.push(("*".to_string(), key, value, None));
     }
 
@@ -76,7 +170,8 @@ pub fn extract(root: &Path) -> Extracted {
             Ok(text) => text,
             Err(_) => continue,
         };
-        let (facts, file_reviews) = file_facts(root, relative, &text);
+        let (facts, file_reviews) =
+            file_facts(root, relative, &text, &framework, optimize_packages);
         keys += facts.len();
         reviews.extend(file_reviews);
         for (key, value, span) in facts {
@@ -135,7 +230,13 @@ fn repo_facts(root: &Path) -> Vec<(&'static str, String)> {
 
 type Fact = (&'static str, String, Option<(u32, u32)>);
 
-fn file_facts(root: &Path, file: &str, text: &str) -> (Vec<Fact>, Vec<Review>) {
+fn file_facts(
+    root: &Path,
+    file: &str,
+    text: &str,
+    framework: &str,
+    optimize_packages: bool,
+) -> (Vec<Fact>, Vec<Review>) {
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<Fact> = Vec::new();
     let mut push = |key: &'static str, value: String, span: Option<(u32, u32)>| {
@@ -217,7 +318,7 @@ fn file_facts(root: &Path, file: &str, text: &str) -> (Vec<Fact>, Vec<Review>) {
         first_await,
     );
 
-    let (branch_uses, guard_before_use) = defer_candidate(&lines, &awaits);
+    let (branch_uses, guard_before_use) = defer_candidate(&lines);
     let defer_span = awaits.first().and_then(|(line, _)| {
         lines.get(*line).and_then(|l| l.find("await").map(|pos| {
             ((*line + 1) as u32, (l[..pos].chars().count() + 1) as u32)
@@ -236,13 +337,13 @@ fn file_facts(root: &Path, file: &str, text: &str) -> (Vec<Fact>, Vec<Review>) {
         is_root_layout(file).to_string(),
         lines.first().map(|_| (1, 1)),
     );
-    let async_server = is_async_component(text) && !text.contains("'use client'");
-    let async_span = first_substr_span(&lines, "async function");
+    let (async_component_flag, awaits_before_jsx_flag, async_span) = async_component(&lines);
+    let async_server = async_component_flag && !text.contains("'use client'");
     push("react.component.async_server", async_server.to_string(), async_span);
     push(
         "react.component.awaits_before_jsx",
-        awaits_before_jsx(&lines).to_string(),
-        first_await,
+        awaits_before_jsx_flag.to_string(),
+        async_span.or(first_await),
     );
     let suspense_span = first_substr_span(&lines, "<Suspense");
     push(
@@ -252,14 +353,40 @@ fn file_facts(root: &Path, file: &str, text: &str) -> (Vec<Fact>, Vec<Review>) {
     );
 
     let import_entries = import_entries(&lines);
-    let barrel_entry = import_entries
-        .iter()
-        .find(|entry| is_barrel(root, file, &entry.source));
-    if let Some(entry) = barrel_entry {
+    let mut actionable_barrel: Option<(&ImportEntry, i64)> = None;
+    let mut review_barrel: Option<&ImportEntry> = None;
+    for entry in &import_entries {
+        if entry.type_only || entry.named_runtime < 1 || !is_barrel(root, file, &entry.source) {
+            continue;
+        }
+        if entry.source.starts_with('.') {
+            match &mut actionable_barrel {
+                Some((_, total)) => *total += entry.named_runtime,
+                slot => *slot = Some((entry, entry.named_runtime)),
+            }
+            continue;
+        }
+        let known_default = framework == "next" && is_next_default_optimized(&entry.source);
+        if known_default {
+            continue;
+        }
+        let may_be_frame_default = framework == "next" || framework == "unknown";
+        if may_be_frame_default {
+            if review_barrel.is_none() {
+                review_barrel = Some(entry);
+            }
+        } else {
+            match &mut actionable_barrel {
+                Some((_, total)) => *total += entry.named_runtime,
+                slot => *slot = Some((entry, entry.named_runtime)),
+            }
+        }
+    }
+    if let Some((entry, named)) = actionable_barrel {
         push("js.import.barrel_package", "true".to_string(), Some(entry.span));
         push(
             "react.import.named_from_barrel_count",
-            named_imports(&lines, &entry.source).to_string(),
+            named.to_string(),
             Some(entry.span),
         );
     }
@@ -358,6 +485,17 @@ fn file_facts(root: &Path, file: &str, text: &str) -> (Vec<Fact>, Vec<Review>) {
                 line: Some(line),
                 column: Some(column),
                 reason: "await dependency independence could not be proven",
+            });
+        }
+    }
+    if actionable_barrel.is_none() && !optimize_packages {
+        if let Some(entry) = review_barrel {
+            reviews.push(Review {
+                rule_id: "react.bundle.barrel_imports",
+                file: file.to_string(),
+                line: Some(entry.span.0),
+                column: Some(entry.span.1),
+                reason: BARREL_REVIEW_REASON,
             });
         }
     }
@@ -846,12 +984,63 @@ fn flag_guard(lines: &[&str], awaits: &[(usize, Vec<String>)]) -> (&'static str,
     ("none", false, false)
 }
 
-fn defer_candidate(lines: &[&str], awaits: &[(usize, Vec<String>)]) -> (i64, bool) {
-    for (line, names) in awaits {
+fn scope_end_line(lines: &[&str], site: &AwaitSite) -> usize {
+    let start_depth = site.scope.len() as i32;
+    let mut depth = start_depth;
+    for (index, line) in lines.iter().enumerate().skip(site.line) {
+        let chars: Vec<char> = line.chars().collect();
+        let begin = if index == site.line { site.col.saturating_sub(1) } else { 0 };
+        let mut quote: Option<char> = None;
+        let mut i = begin;
+        while i < chars.len() {
+            let ch = chars[i];
+            if let Some(q) = quote {
+                if ch == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if ch == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if ch == '\'' || ch == '"' || ch == '`' {
+                quote = Some(ch);
+                i += 1;
+                continue;
+            }
+            if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                break;
+            }
+            if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth -= 1;
+                if depth < start_depth {
+                    return index.saturating_sub(1);
+                }
+            }
+            i += 1;
+        }
+    }
+    lines.len().saturating_sub(1)
+}
+
+fn defer_candidate(lines: &[&str]) -> (i64, bool) {
+    let sites = await_sites(lines);
+    for site in &sites {
+        let names = &site.bindings;
+        if names.is_empty() {
+            continue;
+        }
+        let line = site.line;
+        let end_line = scope_end_line(lines, site);
         let uses: Vec<usize> = lines
             .iter()
             .enumerate()
             .skip(line + 1)
+            .take(end_line.saturating_sub(line))
             .filter(|(_, text)| names.iter().any(|name| references(text, name)))
             .map(|(index, _)| index)
             .collect();
@@ -899,43 +1088,210 @@ fn is_root_layout(file: &str) -> bool {
         || file.ends_with("pages/_app.jsx")
 }
 
-fn is_async_component(text: &str) -> bool {
-    text.contains("async function") && (text.contains("return <") || text.contains("return ("))
+fn function_body_end_line(lines: &[&str], start_line: usize) -> usize {
+    let mut paren = 0i32;
+    let mut depth = 0i32;
+    let mut body_started = false;
+    for (index, line) in lines.iter().enumerate().skip(start_line) {
+        let chars: Vec<char> = line.chars().collect();
+        let mut quote: Option<char> = None;
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if let Some(q) = quote {
+                if ch == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if ch == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if ch == '\'' || ch == '"' || ch == '`' {
+                quote = Some(ch);
+                i += 1;
+                continue;
+            }
+            if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                break;
+            }
+            if ch == '(' {
+                paren += 1;
+            } else if ch == ')' {
+                paren -= 1;
+            } else if ch == '{' {
+                if !body_started {
+                    if paren == 0 {
+                        body_started = true;
+                        depth = 1;
+                    }
+                } else {
+                    depth += 1;
+                }
+            } else if ch == '}' && body_started {
+                depth -= 1;
+                if depth <= 0 {
+                    return index;
+                }
+            }
+            i += 1;
+        }
+    }
+    lines.len().saturating_sub(1)
 }
 
-fn awaits_before_jsx(lines: &[&str]) -> bool {
-    let first_await = lines.iter().position(|line| line.contains("await "));
-    let first_jsx = lines
-        .iter()
-        .position(|line| line.contains("return <") || line.contains("return ("));
-    match (first_await, first_jsx) {
-        (Some(await_line), Some(jsx)) => await_line < jsx,
-        _ => false,
+fn first_jsx_return_line(lines: &[&str]) -> Option<usize> {
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let Some(after) = trimmed.strip_prefix("return") else {
+            continue;
+        };
+        let after = after.trim_start();
+        if after.starts_with('<') {
+            return Some(index);
+        }
+        if let Some(rest) = after.strip_prefix('(') {
+            let rest = rest.trim_start();
+            if rest.starts_with('<') {
+                return Some(index);
+            }
+            for next in lines.iter().skip(index + 1) {
+                let text = next.trim_start();
+                if text.is_empty() || text.starts_with("//") {
+                    continue;
+                }
+                if text.starts_with('<') {
+                    return Some(index);
+                }
+                break;
+            }
+        }
     }
+    None
+}
+
+/// 在同一 async 函数块内确认「返回 JSX」与「JSX 前有 await」，
+/// 避免把 `return (` 返回数组的数据函数或注释里的 await 误判为组件。
+fn async_component(lines: &[&str]) -> (bool, bool, Option<(u32, u32)>) {
+    let mut is_component = false;
+    let mut awaits_before_jsx = false;
+    let mut span = None;
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") || !trimmed.contains("async function") {
+            continue;
+        }
+        let end = function_body_end_line(lines, index);
+        let body = &lines[index..=end];
+        let Some(jsx) = first_jsx_return_line(body) else {
+            continue;
+        };
+        is_component = true;
+        if span.is_none() {
+            span = line_substr_span(lines, index, "async function")
+                .or_else(|| Some(line_span(lines, index)));
+        }
+        if let Some(first) = await_sites(body).first() {
+            if first.line < jsx {
+                awaits_before_jsx = true;
+            }
+        }
+    }
+    (is_component, awaits_before_jsx, span)
 }
 
 struct ImportEntry {
     source: String,
     span: (u32, u32),
+    type_only: bool,
+    named_runtime: i64,
+}
+
+fn import_statement_complete(statement: &str) -> bool {
+    let trimmed = statement.trim();
+    let Some(rest) = trimmed.strip_prefix("import") else {
+        return true;
+    };
+    let rest = rest.trim_start();
+    if rest.starts_with('"') || rest.starts_with('\'') {
+        return quoted(rest).is_some();
+    }
+    trimmed
+        .rfind(" from ")
+        .and_then(|pos| quoted(&trimmed[pos + " from ".len()..]))
+        .is_some()
+}
+
+fn is_type_specifier(specifier: &str) -> bool {
+    let trimmed = specifier.trim();
+    trimmed
+        .strip_prefix("type ")
+        .or_else(|| trimmed.strip_prefix("type\t"))
+        .is_some_and(|rest| !rest.trim().is_empty())
+}
+
+fn parse_import_statement(statement: &str) -> Option<(String, bool, i64)> {
+    let rest = statement.trim().strip_prefix("import")?.trim_start();
+    if rest.starts_with('"') || rest.starts_with('\'') {
+        return Some((quoted(rest)?, false, 0));
+    }
+    let from = rest.rfind(" from ")?;
+    let source = quoted(&rest[from + " from ".len()..])?;
+    let mut clause = rest[..from].trim();
+    let mut type_only = false;
+    if let Some(after) = clause.strip_prefix("type") {
+        if after.starts_with(char::is_whitespace) || after.starts_with('{') {
+            type_only = true;
+            clause = after.trim_start();
+        }
+    }
+    if type_only {
+        return Some((source, true, 0));
+    }
+    let named = match (clause.find('{'), clause.find('}')) {
+        (Some(open), Some(close)) if close > open => top_level_split(&clause[open + 1..close], ',')
+            .into_iter()
+            .filter(|part| !part.trim().is_empty() && !is_type_specifier(part))
+            .count() as i64,
+        _ => 0,
+    };
+    Some((source, false, named))
 }
 
 fn import_entries(lines: &[&str]) -> Vec<ImportEntry> {
     let mut out = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
+    let mut index = 0usize;
+    while index < lines.len() {
+        let trimmed = lines[index].trim();
         if !trimmed.starts_with("import ") {
+            index += 1;
             continue;
         }
-        let span = line_span(lines, index);
-        if let Some((_, rest)) = trimmed.split_once("from ") {
-            if let Some(source) = quoted(rest) {
-                out.push(ImportEntry { source, span });
-            }
-        } else if let Some(start) = trimmed.find("import \"") {
-            if let Some(source) = quoted(&trimmed[start + "import ".len()..]) {
-                out.push(ImportEntry { source, span });
-            }
+        let start = index;
+        let mut statement = trimmed.trim_end_matches(';').trim().to_string();
+        let mut end = index;
+        while !import_statement_complete(&statement)
+            && end + 1 < lines.len()
+            && end - start < 20
+        {
+            end += 1;
+            statement.push(' ');
+            statement.push_str(lines[end].trim().trim_end_matches(';').trim());
         }
+        if let Some((source, type_only, named_runtime)) = parse_import_statement(&statement) {
+            out.push(ImportEntry {
+                source,
+                span: line_span(lines, start),
+                type_only,
+                named_runtime,
+            });
+        }
+        index = end + 1;
     }
     out
 }
@@ -1014,7 +1370,10 @@ fn expensive_work_span(lines: &[&str], expensive: bool, work_in_usememo: bool) -
 }
 
 fn is_barrel(root: &Path, file: &str, source: &str) -> bool {
-    if BARREL_PACKAGES.contains(&source) {
+    if BARREL_PACKAGES.contains(&source)
+        || source == "@heroicons/react"
+        || source.starts_with("@heroicons/react/")
+    {
         return true;
     }
     if !source.starts_with('.') {
@@ -1032,19 +1391,11 @@ fn is_barrel(root: &Path, file: &str, source: &str) -> bool {
             .any(|extension| absolute.join(format!("index.{extension}")).is_file())
 }
 
-fn named_imports(lines: &[&str], source: &str) -> i64 {
-    for line in lines {
-        let trimmed = line.trim();
-        if !trimmed.starts_with("import ") || !trimmed.contains(source) {
-            continue;
-        }
-        if let (Some(open), Some(close)) = (trimmed.find('{'), trimmed.find('}')) {
-            if close > open {
-                return top_level_split(&trimmed[open + 1..close], ',').len() as i64;
-            }
-        }
-    }
-    0
+/// Next 15 默认已按成员改写导入的包：直接从 barrel 候选中排除。
+fn is_next_default_optimized(source: &str) -> bool {
+    source == "@heroicons/react"
+        || source.starts_with("@heroicons/react/")
+        || NEXT_DEFAULT_OPTIMIZED.contains(&source)
 }
 
 fn is_heavy(source: &str) -> bool {
@@ -1260,7 +1611,15 @@ fn rerender_signals(lines: &[&str]) -> (bool, bool, &'static str) {
 
 fn is_work_line(line: &str) -> bool {
     let trimmed = line.trim_start();
-    if trimmed.starts_with("//") || trimmed.starts_with("return") {
+    if trimmed.starts_with("//")
+        || trimmed.starts_with("return")
+        || trimmed.starts_with("type ")
+        || trimmed.starts_with("interface ")
+        || trimmed.starts_with("export type ")
+        || trimmed.starts_with("export interface ")
+        || trimmed.starts_with("import ")
+        || trimmed.starts_with("declare ")
+    {
         return false;
     }
     [".map(", ".filter(", ".reduce(", "Array.from(", "= {", "new "]
@@ -1509,6 +1868,48 @@ mod tests {
             top_level_split("a, fn(b, c), d", ','),
             vec!["a".to_string(), "fn(b, c)".to_string(), "d".to_string()]
         );
+    }
+
+    #[test]
+    fn import_type_and_next_defaults_are_classified() {
+        let lines = vec![
+            "import type { ListItem } from \".\";",
+            "import { type Foo, Bar as Baz } from \"@headlessui/react\";",
+        ];
+        let entries = import_entries(&lines);
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].type_only);
+        assert_eq!(entries[0].named_runtime, 0);
+        assert!(!entries[1].type_only);
+        assert_eq!(entries[1].named_runtime, 1);
+        assert!(is_next_default_optimized("@headlessui/react"));
+        assert!(is_next_default_optimized("lucide-react"));
+        assert!(is_next_default_optimized("@heroicons/react/24/outline"));
+        assert!(is_next_default_optimized("@heroicons/react"));
+        assert!(!is_next_default_optimized("react-icons"));
+        assert!(!is_next_default_optimized("@acme/barrel"));
+    }
+
+    #[test]
+    fn type_only_multiline_import_is_skipped() {
+        let lines = vec![
+            "import type {",
+            "  ListItem,",
+            "  PathFilterItem,",
+            "} from \".\";",
+        ];
+        let entries = import_entries(&lines);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].type_only);
+        assert_eq!(entries[0].named_runtime, 0);
+        assert_eq!(entries[0].span, (1, 1));
+    }
+
+    #[test]
+    fn type_declarations_are_not_expensive_work() {
+        assert!(!is_work_line("type CartContextType = {"));
+        assert!(!is_work_line("interface Props = {"));
+        assert!(is_work_line("const rows = items.map((item) => item);"));
     }
 
     #[test]

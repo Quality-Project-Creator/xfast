@@ -377,7 +377,12 @@ impl Finding {
 
     pub fn evidence_detail(&self) -> &'static str {
         if self.review_reason.is_some() {
-            "needs review: await dependency independence could not be proven"
+            match self.rule.id {
+                "react.bundle.barrel_imports" => {
+                    "needs review: barrel package may be optimized by framework defaults"
+                }
+                _ => "needs review: await dependency independence could not be proven",
+            }
         } else {
             self.rule.evidence_detail
         }

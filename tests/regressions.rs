@@ -122,7 +122,7 @@ fn ignored_build_dirs_do_not_change_findings_before_or_after_build() {
     assert_eq!(output.status.code(), Some(0));
     let baseline = stdout(&output);
     let chunks = finding_chunks(&baseline);
-    assert_eq!(chunks.len(), 4, "{baseline}");
+    assert_eq!(chunks.len(), 5, "{baseline}");
     for chunk in &chunks {
         for dir in IGNORED_DIRS {
             assert!(
@@ -177,7 +177,7 @@ fn commerce_patterns_have_real_locations_and_no_unsafe_parallel() {
     assert_eq!(output.status.code(), Some(0));
     let json = stdout(&output);
     let chunks = finding_chunks(&json);
-    assert_eq!(chunks.len(), 4, "{json}");
+    assert_eq!(chunks.len(), 5, "{json}");
 
     let find = |file: &str| {
         chunks
@@ -212,12 +212,55 @@ fn commerce_patterns_have_real_locations_and_no_unsafe_parallel() {
         "{ambiguous}"
     );
 
-    // 事实 span 定位真实 import 行（第 4 行），而不是固定 line 2。
-    let barrel = find("components/cart/cart-dialog.tsx");
-    assert!(barrel.contains("\"rule\":\"react.bundle.barrel_imports\""), "{barrel}");
+    // @headlessui/react 已在 Next 15 默认 optimizePackageImports 列表：不得报 critical。
     assert!(
-        barrel.contains("\"location\":{\"file\":\"components/cart/cart-dialog.tsx\",\"line\":4,\"column\":1}"),
-        "{barrel}"
+        !json.contains("\"file\":\"components/cart/cart-dialog.tsx\""),
+        "Next default optimized package must not be reported: {json}"
+    );
+    // 同列表的 lucide-react / @heroicons/react 同样排除。
+    assert!(
+        !json.contains("\"file\":\"lib/known-default-barrel.ts\""),
+        "Next default optimized packages must not be reported: {json}"
+    );
+    // `import type` 在运行时零字节：类型导入不构成 barrel 运行时 finding。
+    assert!(
+        !json.contains("\"file\":\"components/layout/search/filter/dropdown.tsx\""),
+        "type-only import must not be reported: {json}"
+    );
+    // 注释里的 "await" 不算真实 await；非 JSX 的 return ( 不算组件；跨函数作用域不构成 defer；
+    // `type X = {` 不算昂贵渲染工作。
+    for file in [
+        "app/layout.tsx",
+        "lib/shopify-fetch.ts",
+        "lib/await-scope.ts",
+        "components/cart/cart-context.tsx",
+    ] {
+        assert!(
+            !json.contains(&format!("\"file\":\"{file}\"")),
+            "false-positive extraction pattern must not be reported: {file}: {json}"
+        );
+    }
+
+    // 本地 barrel 的运行时命名导入仍是可执行 critical，并定位真实 import 行。
+    let local_barrel = find("components/legacy-barrel/consumer.ts");
+    assert!(local_barrel.contains("\"rule\":\"react.bundle.barrel_imports\""), "{local_barrel}");
+    assert!(local_barrel.contains("\"severity\":\"critical\""), "{local_barrel}");
+    assert!(
+        local_barrel.contains("\"location\":{\"file\":\"components/legacy-barrel/consumer.ts\",\"line\":1,\"column\":1}"),
+        "{local_barrel}"
+    );
+    assert!(!local_barrel.contains("needs_review"), "{local_barrel}");
+
+    // 第三方 barrel 包在 Next 下无法确定是否被默认优化 → needs_review，而非 critical。
+    let unknown_barrel = find("lib/unknown-barrel.ts");
+    assert!(unknown_barrel.contains("\"rule\":\"react.bundle.barrel_imports\""), "{unknown_barrel}");
+    assert!(unknown_barrel.contains("\"severity\":\"medium\""), "{unknown_barrel}");
+    assert!(unknown_barrel.contains("\"review\":\"needs_review\""), "{unknown_barrel}");
+    assert!(unknown_barrel.contains("\"advisory\":true"), "{unknown_barrel}");
+    assert!(unknown_barrel.contains("\"patch\":null"), "{unknown_barrel}");
+    assert!(
+        unknown_barrel.contains("\"location\":{\"file\":\"lib/unknown-barrel.ts\",\"line\":1,\"column\":1}"),
+        "{unknown_barrel}"
     );
 
     let suspense = find("app/search/page.tsx");
